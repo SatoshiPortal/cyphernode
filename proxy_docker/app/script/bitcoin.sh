@@ -357,19 +357,19 @@ getfeerate() {
   local feerate
 
   if [ "${BITCOIN_NETWORK}" = "mainnet" ]; then
-    feerate=$(getfeeratefromurl "https://mempool.bullbitcoin.com/api/v1/fees/recommended" "${priority}")
+    feerate=$(getfeeratefromurl "https://mempool.bullbitcoin.com/api/v1/fees/precise" "${priority}")
     if [ -n "$feerate" ]; then
       echo "{\"feerate\":\"${feerate}\"}"
       return 0
     fi
 
-    feerate=$(getfeeratefromurl "https://mempool.space/api/v1/fees/recommended" "${priority}")
+    feerate=$(getfeeratefromurl "https://mempool.space/api/v1/fees/precise" "${priority}")
     if [ -n "$feerate" ]; then
       echo "{\"feerate\":\"${feerate}\"}"
       return 0
     fi
   elif [ "${BITCOIN_NETWORK}" = "testnet" ]; then
-   feerate=$(getfeeratefromurl "https://mempool.space/testnet/api/v1/fees/recommended" "${priority}")
+   feerate=$(getfeeratefromurl "https://mempool.space/testnet/api/v1/fees/precise" "${priority}")
    if [ -n "$feerate" ]; then
      echo "{\"feerate\":\"${feerate}\"}"
      return 0
@@ -392,7 +392,7 @@ getfeerate() {
     if [ "${feerate}" = "null" ]; then
       feerate="1"
     else
-      feerate=$(awk "BEGIN { printf \"%d\", $feerate * 100000000 / 1000 }")
+      feerate=$(awk "BEGIN { printf \"%.15g\", $feerate * 100000000 / 1000 }")
     fi
   else
     trace "[getfeerate] Faild to get feerate!"
