@@ -31,7 +31,7 @@ exec_in_test_container() {
 tests_getfeerate() {
   trace 1 "\n\n[tests_getfeerate] ${BCyan}Let's test the getfeerate features!...${Color_Off}\n"
 
-  local current_mempool_values=$(curl -s -m 3 https://mempool.bullbitcoin.com/api/v1/fees/recommended)
+  local current_mempool_values=$(curl -s -m 3 https://mempool.bullbitcoin.com/api/v1/fees/precise)
   trace 2 "\n\n[tests_getfeerate] Current mempool.bullbitcoin.com values: ${Cyan}${current_mempool_values}${Color_Off}\n"
 
   # bitcoin_getfeerate
