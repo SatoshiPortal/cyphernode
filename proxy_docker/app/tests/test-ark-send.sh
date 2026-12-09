@@ -581,6 +581,15 @@ MOCK
   res_bark=$(barkd_call POST /wallet/refresh/delegated/vtxos "${big}")
   check "barkd_call streams >256KiB payload via stdin (no ARG_MAX)" \
     "jqcheck '${res_bark}' '.bytes == ${biglen}'"
+
+  # Verify confirmation.sh accepts >200KiB base64 walletnotify payload over stdin ("-")
+  . ./confirmation.sh
+  sql() { printf '%s\n' "$1" > "${ARG_TMP}/conf_sql.txt"; printf ''; }
+  do_callbacks() { :; }
+  big_tx="{\"txid\":\"deadbeef\",\"details\":[{\"address\":\"bcrt1qtestaddr\"}],\"hex\":\"${pad}\"}"
+  out_conf=$(printf '%s' "${big_tx}" | base64 | tr -d '\n' | confirmation - true)
+  check "confirmation streams >256KiB base64 walletnotify via stdin (no ARG_MAX)" \
+    "jqcheck '${out_conf}' '.result == \"confirmed\"' && grep -Fq \"'bcrt1qtestaddr'\" '${ARG_TMP}/conf_sql.txt'"
   exit ${fail}
 ) || fail=1
 

@@ -10,7 +10,7 @@ elements_node_walletnotify() {
     mosquitto_sub -h broker -t cyphernode/elements/walletnotify | while read -r message
     do
       trace "[elements_node_walletnotify] Processing cyphernode/elements/walletnotify from elements node"
-      ./elements_confirmation.sh "${message}"
+      printf '%s' "${message}" | ./elements_confirmation.sh -
     done
 
     trace "[elements_node_walletnotify] reconnecting in 10 secs"
