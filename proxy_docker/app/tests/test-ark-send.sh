@@ -71,7 +71,9 @@ barkd_call() {
             movements="${movements}"',{"id":6,"status":"successful","sent_to":[{"destination":{"type":"ark","value":"'${DEST}'"},"amount_sat":500}]}'"${NEW_MOVEMENTS}"
           fi
           echo "[${movements}]"; return 0 ;;
-        /boards/board-amount) echo '{"funding_tx":{"txid":"txid-b"},"vtxos":["v1"],"movement_id":14}'; return 0 ;;
+        /boards/board-amount) echo '{"funding_tx":{"txid":"txid-b"},"vtxos":["v1"],"movement_id":14,"amount_sat":998}'; return 0 ;;
+        /boards/funding-address) echo '{"address":"bcrt1pboardaddr","expiry_height":6800,"funding":{"address":"bcrt1pboardaddr","expiry_height":6800}}'; return 0 ;;
+        /boards/board-psbt) echo '{"funding_tx":{"txid":"txid-psbt"},"vtxos":["v-psbt"],"movement_id":19,"amount_sat":49700}'; return 0 ;;
         /wallet/offboard/vtxos) echo '{"offboard_txid":"txid-o","movement_id":15}'; return 0 ;;
         /wallet/vtxos) echo "${VTXOS:-[]}"; return 0 ;;
       esac ;;
@@ -230,6 +232,31 @@ check "board records the history floor and wallet generation with the job" \
   "grep -Fq \"VALUES ('board', 'topup-1', 'http://app/job?x=1|2', '[]', 5, '', 'pending') ON CONFLICT DO NOTHING RETURNING id\" '${SQL_LOG}'"
 check "board binds the funding txid, VTXOs and movement ID" \
   "grep -Fq \"UPDATE ark_job SET txid='txid-b', vtxos='[\\\"v1\\\"]', movement_id=COALESCE(14, movement_id) WHERE id=9\" '${SQL_LOG}'"
+
+: > "${BARKD_LOG}"
+out=$(ark_board_funding_address '{"lifetime_blocks":288}')
+check "ark_board_funding_address proxies lifetime_blocks to /boards/funding-address" \
+  "jqcheck '${out}' '.address == \"bcrt1pboardaddr\" and .expiry_height == 6800 and .funding.expiry_height == 6800' &&
+   grep -q '^POST /boards/funding-address$' '${BARKD_LOG}'"
+
+out=$(ark_board_funding_address '{"lifetime_blocks":288,"expiry_height":7000}')
+check "ark_board_funding_address rejects both lifetime_blocks and expiry_height" \
+  "jqcheck '${out}' '.error.code == -32602'"
+
+: > "${BARKD_LOG}"
+: > "${SQL_LOG}"
+out=$(ark_board '{"psbt":"cHNidP8BAQ==","funding":{"address":"bcrt1pboardaddr","expiry_height":6800},"label":"decoy-board-1"}')
+check "ark_board psbt mode posts to /boards/board-psbt and returns amount_sat" \
+  "jqcheck '${out}' '.id == 9 and .txid == \"txid-psbt\" and .vtxos == [\"v-psbt\"] and .movementId == 19 and .amount_sat == 49700' &&
+   grep -q '^POST /boards/board-psbt$' '${BARKD_LOG}'"
+
+out=$(ark_board '{"psbt":"cHNidP8BAQ==","label":"decoy-board-bad"}')
+check "ark_board psbt mode requires funding session object" \
+  "jqcheck '${out}' '.error.code == -32602'"
+
+out=$(ark_board '{"psbt":"cHNidP8BAQ==","funding":{"address":"bcrt1pboardaddr"},"amount":1000,"label":"decoy-board-both"}')
+check "ark_board rejects combining psbt and amount" \
+  "jqcheck '${out}' '.error.code == -32602'"
 
 : > "${BARKD_LOG}"
 out=$(ark_board '{"amount":1000,"label":"dupjob"}')

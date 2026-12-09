@@ -559,7 +559,55 @@ ark_job_prepare() {
   }
 }
 
+# ark_board_funding_address: {"lifetime_blocks":288} or {"expiry_height":12345} or {}
+# Opens a board cosign session and returns {address, expiry_height, funding}.
+ark_board_funding_address() {
+  trace "Entering ark_board_funding_address()..."
+
+  local request=${1:-"{}"}
+  local lifetime expiry body response returncode
+
+  if [ -z "${request}" ]; then
+    request='{}'
+  fi
+  lifetime=$(printf '%s' "${request}" | jq -r '.lifetime_blocks // empty')
+  expiry=$(printf '%s' "${request}" | jq -r '.expiry_height // empty')
+
+  if [ -n "${lifetime}" ] && [ -n "${expiry}" ]; then
+    echo '{"error":{"code":-32602,"message":"specify at most one of lifetime_blocks or expiry_height"}}'
+    return 1
+  fi
+  if [ -n "${lifetime}" ]; then
+    case "${lifetime}" in
+      *[!0-9]*|0*)
+        echo '{"error":{"code":-32602,"message":"lifetime_blocks must be a positive integer"}}'
+        return 1
+        ;;
+    esac
+    body=$(jq -cn --argjson l "${lifetime}" '{lifetime_blocks: $l}')
+  elif [ -n "${expiry}" ]; then
+    case "${expiry}" in
+      *[!0-9]*|0*)
+        echo '{"error":{"code":-32602,"message":"expiry_height must be a positive integer"}}'
+        return 1
+        ;;
+    esac
+    body=$(jq -cn --argjson e "${expiry}" '{expiry_height: $e}')
+  else
+    body='{}'
+  fi
+
+  response=$(barkd_call POST /boards/funding-address "${body}")
+  returncode=$?
+  if [ "${returncode}" -ne 0 ]; then
+    barkd_error "${returncode}" "${response}"
+    return 1
+  fi
+  printf '%s\n' "${response}"
+}
+
 # ark_board: {"amount":100000,"label":"topup-1","callbackURL":"..."} or {"all":true,...}
+#   or {"psbt":"cHNidP8...","funding":{...},"label":"decoy-board-1","callbackURL":"..."}
 #
 # The job is recorded before barkd is called so a repeated label cannot board
 # twice. A refusal leaves the job failed with barkd's message. barkd takes
@@ -570,11 +618,14 @@ ark_board() {
   trace "Entering ark_board()..."
 
   local request=${1}
-  local amount all label callback_url generation floor
-  local response returncode txid vtxos movement_id id
+  local amount all psbt funding funding_type label callback_url generation floor
+  local response returncode txid vtxos movement_id amount_sat id body
 
   amount=$(printf '%s' "${request}" | jq -r '.amount // empty')
   all=$(printf '%s' "${request}" | jq -r '.all // false')
+  psbt=$(printf '%s' "${request}" | jq -r '.psbt // empty')
+  funding=$(printf '%s' "${request}" | jq -c '.funding // empty')
+  funding_type=$(printf '%s' "${request}" | jq -r '.funding | type')
   label=$(printf '%s' "${request}" | jq -r '.label // empty')
   callback_url=$(printf '%s' "${request}" | jq -r '.callbackURL // empty')
   if [ -n "${callback_url}" ] && ! ark_is_valid_callback_url "${callback_url}"; then
@@ -582,10 +633,19 @@ ark_board() {
     return 1
   fi
 
-  if [ "${all}" != "true" ]; then
+  if [ -n "${psbt}" ]; then
+    if [ "${all}" = "true" ] || [ -n "${amount}" ]; then
+      echo '{"error":{"code":-32602,"message":"psbt cannot be combined with amount or all"}}'
+      return 1
+    fi
+    if [ "${funding_type}" != "object" ]; then
+      echo '{"error":{"code":-32602,"message":"funding session object is required with psbt"}}'
+      return 1
+    fi
+  elif [ "${all}" != "true" ]; then
     case "${amount}" in
       ''|*[!0-9]*|0*)
-        echo '{"error":{"code":-32602,"message":"amount must be a positive integer number of satoshis, or all must be true"}}'
+        echo '{"error":{"code":-32602,"message":"amount must be a positive integer number of satoshis, or all must be true, or psbt must be set"}}'
         return 1
         ;;
     esac
@@ -604,7 +664,11 @@ ark_board() {
     *) printf '%s' "${id}"; return 1 ;;
   esac
 
-  if [ "${all}" = "true" ]; then
+  if [ -n "${psbt}" ]; then
+    body=$(printf '%s' "${request}" | jq -c '{psbt: .psbt, funding: .funding}')
+    response=$(barkd_call POST /boards/board-psbt "${body}")
+    returncode=$?
+  elif [ "${all}" = "true" ]; then
     response=$(barkd_call POST /boards/board-all)
     returncode=$?
   else
@@ -619,14 +683,15 @@ ark_board() {
   txid=$(printf '%s' "${response}" | jq -r '.funding_tx.txid // empty')
   vtxos=$(printf '%s' "${response}" | jq -c '.vtxos // []')
   movement_id=$(printf '%s' "${response}" | jq -r '.movement_id | numbers | select(. >= 0 and floor == .)')
+  amount_sat=$(printf '%s' "${response}" | jq -r '.amount_sat | numbers | select(. >= 0 and floor == .)')
   if ! sql "UPDATE ark_job SET txid='$(sql_quote "${txid}")', vtxos='$(sql_quote "${vtxos}")', movement_id=COALESCE(${movement_id:-NULL}, movement_id) WHERE id=${id}" > /dev/null; then
     ark_job_unknown "${id}" "${label}"
     return 1
   fi
 
   jq -cn --argjson id "${id}" --arg lbl "${label}" --arg txid "${txid}" --argjson vtxos "${vtxos}" \
-    --arg cb "${callback_url}" --argjson m "${movement_id:-null}" \
-    '{id: $id, event: "ark_board", "label": $lbl, status: "pending", txid: $txid, movementId: $m, vtxos: $vtxos, callbackURL: (if $cb == "" then null else $cb end)}'
+    --arg cb "${callback_url}" --argjson m "${movement_id:-null}" --argjson amt "${amount_sat:-null}" \
+    '{id: $id, event: "ark_board", "label": $lbl, status: "pending", txid: $txid, movementId: $m, vtxos: $vtxos, amount_sat: $amt, callbackURL: (if $cb == "" then null else $cb end)}'
 }
 
 # ark_offboard: {"vtxos":["..."],"address":"bc1...","label":"exit-1","callbackURL":"..."} or {"all":true,...}

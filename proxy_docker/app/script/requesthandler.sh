@@ -1297,6 +1297,10 @@ main() {
                 response=$(ark_send "${line}")
                 returncode=$?
                 ;;
+              ark_board_funding_address)
+                response=$(ark_board_funding_address "${line}")
+                returncode=$?
+                ;;
               ark_board)
                 response=$(ark_board "${line}")
                 returncode=$?
