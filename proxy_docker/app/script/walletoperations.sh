@@ -498,10 +498,19 @@ createfundedpsbt() {
   trace "[createfundedpsbt] locktime=${locktime}"
   local options=$(echo "${request}" | jq -r ".options // {}")
   trace "[createfundedpsbt] options=${options}"
+  local bip32derivs=$(echo "${request}" | jq -r "if has(\"bip32derivs\") then .bip32derivs else true end")
+  local version=$(echo "${request}" | jq -r "if has(\"version\") then .version else 2 end")
+  local psbt_version=$(echo "${request}" | jq -r "if has(\"psbt_version\") then .psbt_version else empty end")
 
   local response
+  local data
 
-  local data='{"method":"walletcreatefundedpsbt","params":['${inputs}','${outputs}','${locktime}','${options}']}'
+  if [ -n "${psbt_version}" ]; then
+    trace "[createfundedpsbt] psbt_version=${psbt_version}"
+    data='{"method":"walletcreatefundedpsbt","params":['${inputs}','${outputs}','${locktime}','${options}','${bip32derivs}','${version}','${psbt_version}']}'
+  else
+    data='{"method":"walletcreatefundedpsbt","params":['${inputs}','${outputs}','${locktime}','${options}']}'
+  fi
 
   if [ -n "${wallet}" ]; then
     response=$(send_to_spender_node "${data}" "${wallet}")
