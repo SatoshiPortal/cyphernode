@@ -52,10 +52,14 @@ barkd_call() {
   rm -f "$(barkd_http_code_file)"
   barkd_curl_cfg || return 1
 
-  trace "[barkd_call] ${method} ${BARKD_URL}/api/v1${path} body=${body}"
+  if [ "${#body}" -gt 4096 ]; then
+    trace "[barkd_call] ${method} ${BARKD_URL}/api/v1${path} body=(${#body} bytes)"
+  else
+    trace "[barkd_call] ${method} ${BARKD_URL}/api/v1${path} body=${body}"
+  fi
   if [ -n "${body}" ]; then
-    output=$(curl -s -K "${BARKD_CURL_CFG}" -X "${method}" -H "Content-Type: application/json" \
-      --data "${body}" --max-time "${BARKD_TIMEOUT:-300}" -w '\n%{http_code}' "${BARKD_URL}/api/v1${path}")
+    output=$(printf '%s' "${body}" | curl -s -K "${BARKD_CURL_CFG}" -X "${method}" -H "Content-Type: application/json" \
+      --data-binary @- --max-time "${BARKD_TIMEOUT:-300}" -w '\n%{http_code}' "${BARKD_URL}/api/v1${path}")
   else
     output=$(curl -s -K "${BARKD_CURL_CFG}" -X "${method}" \
       --max-time "${BARKD_TIMEOUT:-300}" -w '\n%{http_code}' "${BARKD_URL}/api/v1${path}")

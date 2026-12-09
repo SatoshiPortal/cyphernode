@@ -527,4 +527,61 @@ check "ark_url_decode decodes percent-encoded labels" \
   exit ${fail}
 ) || fail=1
 
+# --- Large payload stdin transport (avoid Linux ARG_MAX / MAX_ARG_STRLEN) ----
+
+(
+  ARG_TMP=$(mktemp -d)
+  trap 'rm -rf "${ARG_TMP}"' EXIT
+  mkdir -p "${ARG_TMP}/bin"
+  cat > "${ARG_TMP}/bin/curl" <<'MOCK'
+#!/bin/sh
+body=$(cat)
+len=${#body}
+for arg in "$@"; do
+  if [ "${#arg}" -gt 1024 ]; then
+    echo "large arg passed on argv (${#arg} bytes)" >&2
+    exit 99
+  fi
+done
+case "$*" in
+  *'-w'*) printf '{"ok":true,"bytes":%s}\n200' "${len}" ;;
+  *) printf '{"result":{"bytes":%s},"error":null}\n' "${len}" ;;
+esac
+MOCK
+  chmod +x "${ARG_TMP}/bin/curl"
+  PATH="${ARG_TMP}/bin:${PATH}"
+  TRACING=""
+  BARKD_URL="http://barkd.test"
+  BARKD_TOKEN_FILE="${ARG_TMP}/token"
+  BARKD_CURL_CFG="${ARG_TMP}/curl.cfg"
+  ARK_LOCK_DIR="${ARG_TMP}"
+  printf 'tok123' > "${BARKD_TOKEN_FILE}"
+  . ./sendtobitcoinnode.sh
+  . ./sendtoelementsnode.sh
+  . ./sendtobarkd.sh
+
+  # Build >260 KiB JSON payload (>128 KiB Linux MAX_ARG_STRLEN) in pure POSIX sh
+  pad="aaaaaaaaaaaaaaaa"
+  i=0
+  while [ "${i}" -lt 14 ]; do
+    pad="${pad}${pad}"
+    i=$((i + 1))
+  done
+  big="{\"method\":\"createrawtransaction\",\"params\":[\"${pad}\"]}"
+  biglen=${#big}
+
+  res_btc=$(send_to_bitcoin_node "http://btc.test" "/dev/null" "${big}")
+  check "send_to_bitcoin_node streams >256KiB payload via stdin (no ARG_MAX)" \
+    "jqcheck '${res_btc}' '.result.bytes == ${biglen}'"
+
+  res_el=$(send_to_elements_node "http://el.test" "/dev/null" "${big}")
+  check "send_to_elements_node streams >256KiB payload via stdin (no ARG_MAX)" \
+    "jqcheck '${res_el}' '.result.bytes == ${biglen}'"
+
+  res_bark=$(barkd_call POST /wallet/refresh/delegated/vtxos "${big}")
+  check "barkd_call streams >256KiB payload via stdin (no ARG_MAX)" \
+    "jqcheck '${res_bark}' '.bytes == ${biglen}'"
+  exit ${fail}
+) || fail=1
+
 exit ${fail}
