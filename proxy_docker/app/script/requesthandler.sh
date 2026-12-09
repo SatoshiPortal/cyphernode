@@ -85,7 +85,7 @@ main() {
       if [ "${http_method}" = "POST" ] && [ "${content_length}" -gt "0" ]; then
 #        read -rd '' -n ${content_length} line
         line=$(dd bs=1 count=${content_length} 2>/dev/null)
-        line=$(echo "${line}" | jq -c)
+        line=$(printf '%s' "${line}" | jq -c)
         trace "[main] line=${line}"
       fi
       case "${cmd}" in
@@ -1224,145 +1224,144 @@ main() {
           local network=$(echo "${line}" | jq -r ".network // \"bitcoin\"")
           trace "[check_bolt11_mrh] network: ${network}"
 
-          ark_server=
-          [ "${FEATURE_ARK}" = "true" ] && ark_server=$(ark_server_pubkey)
-
-          response=$(check_bolt11_mrh "${bolt11}" "${network}" "${ark_server}")
+          response=$(check_bolt11_mrh "${bolt11}" "${network}")
           returncode=$?
           ;;
-        ark_getinfo)
-          # GET http://192.168.111.152:8080/ark_getinfo
-
-          response=$(ark_getinfo)
-          returncode=$?
-          ;;
-        ark_getbalance)
-          # GET http://192.168.111.152:8080/ark_getbalance
-
-          response=$(ark_getbalance)
-          returncode=$?
-          ;;
-        ark_listvtxos)
-          # GET http://192.168.111.152:8080/ark_listvtxos
-
-          response=$(ark_listvtxos)
-          returncode=$?
-          ;;
-        ark_listmovements)
-          # GET http://192.168.111.152:8080/ark_listmovements
-
-          response=$(ark_listmovements)
-          returncode=$?
-          ;;
-        ark_getmovement)
-          # GET http://192.168.111.152:8080/ark_getmovement/12
-
-          response=$(ark_getmovement "$(echo "${line}" | cut -d ' ' -f2 | cut -d '/' -f3)")
-          returncode=$?
-          ;;
-        ark_getnewaddress)
-          # GET http://192.168.111.152:8080/ark_getnewaddress
-
-          response=$(ark_getnewaddress)
-          returncode=$?
-          ;;
-        ark_watch)
-          # POST http://192.168.111.152:8080/ark_watch
-          # BODY {"address":"ark1...","callbackURL":"192.168.111.233:1111/callback","label":"order-42","eventMessage":"eyJ...","expectedAmount":12345}
-
-          response=$(ark_watchrequest "${line}")
-          returncode=$?
-          ;;
-        ark_unwatch)
-          # GET http://192.168.111.152:8080/ark_unwatch/ark1...
-          # or
-          # POST http://192.168.111.152:8080/ark_unwatch
-          # BODY {"address":"ark1...","callbackURL":"192.168.111.233:1111/callback"}
-          # or
-          # BODY {"id":12}
-
-          if [ "${http_method}" = "POST" ]; then
-            response=$(ark_unwatchrequest "$(echo "${line}" | jq -r ".id // empty")" "$(ark_request_address "${line}")" "$(echo "${line}" | jq -r ".callbackURL // empty")")
+        ark_*)
+          if [ "${FEATURE_ARK}" != "true" ]; then
+            response='{"error":{"code":-32601,"message":"Ark feature is not enabled"}}'
+            returncode=1
           else
-            response=$(ark_unwatchrequest "" "$(echo "${line}" | cut -d ' ' -f2 | cut -d '/' -f3)" "")
+            case "${cmd}" in
+              ark_getinfo)
+                response=$(ark_getinfo)
+                returncode=$?
+                ;;
+              ark_getbalance)
+                response=$(ark_getbalance)
+                returncode=$?
+                ;;
+              ark_listvtxos)
+                response=$(ark_listvtxos)
+                returncode=$?
+                ;;
+              ark_listmovements)
+                response=$(ark_listmovements)
+                returncode=$?
+                ;;
+              ark_getmovement)
+                response=$(ark_getmovement "$(printf '%s' "${line}" | cut -d ' ' -f2 | cut -d '/' -f3)")
+                returncode=$?
+                ;;
+              ark_getnewaddress)
+                response=$(ark_getnewaddress)
+                returncode=$?
+                ;;
+              ark_validateaddress)
+                if [ "${http_method}" = "POST" ]; then
+                  response=$(ark_validateaddress "${line}")
+                else
+                  local raw_path raw_addr
+                  raw_path=$(printf '%s' "${line}" | cut -d ' ' -f2)
+                  raw_addr=
+                  case "${raw_path}" in
+                    /ark_validateaddress/*) raw_addr=$(ark_url_decode "${raw_path#/ark_validateaddress/}") ;;
+                  esac
+                  response=$(ark_validateaddress "${raw_addr}")
+                fi
+                returncode=$?
+                ;;
+              ark_watch)
+                response=$(ark_watchrequest "${line}")
+                returncode=$?
+                ;;
+              ark_unwatch)
+                if [ "${http_method}" = "POST" ]; then
+                  response=$(ark_unwatchrequest "$(printf '%s' "${line}" | jq -r '.id // empty')" "$(ark_request_address "${line}")" "$(printf '%s' "${line}" | jq -r '.callbackURL // empty')")
+                else
+                  local raw_path raw_addr
+                  raw_path=$(printf '%s' "${line}" | cut -d ' ' -f2)
+                  raw_addr=
+                  case "${raw_path}" in
+                    /ark_unwatch/*) raw_addr=$(ark_url_decode "${raw_path#/ark_unwatch/}") ;;
+                  esac
+                  response=$(ark_unwatchrequest "" "${raw_addr}" "")
+                fi
+                returncode=$?
+                ;;
+              ark_getactivewatches)
+                response=$(ark_getactivewatches)
+                returncode=$?
+                ;;
+              ark_send)
+                response=$(ark_send "${line}")
+                returncode=$?
+                ;;
+              ark_board)
+                response=$(ark_board "${line}")
+                returncode=$?
+                ;;
+              ark_offboard)
+                response=$(ark_offboard "${line}")
+                returncode=$?
+                ;;
+              ark_offboardfee)
+                response=$(ark_offboardfee "${line}")
+                returncode=$?
+                ;;
+              ark_refresh)
+                response=$(ark_refresh "${line}")
+                returncode=$?
+                ;;
+              ark_getjob)
+                local raw_path job_label
+                raw_path=$(printf '%s' "${line}" | cut -d ' ' -f2)
+                job_label=
+                case "${raw_path}" in
+                  /ark_getjob/*) job_label=$(ark_url_decode "${raw_path#/ark_getjob/}") ;;
+                esac
+                response=$(ark_getjob "${job_label}")
+                returncode=$?
+                ;;
+              ark_onchain_getnewaddress)
+                response=$(ark_onchain_getnewaddress)
+                returncode=$?
+                ;;
+              ark_onchain_getbalance)
+                response=$(ark_onchain_getbalance)
+                returncode=$?
+                ;;
+              ark_lnpay)
+                response=$(ark_lnpay "${line}")
+                returncode=$?
+                ;;
+              ark_lncreateinvoice)
+                response=$(ark_lncreateinvoice "${line}")
+                returncode=$?
+                ;;
+              ark_lngetinvoice)
+                local raw_path inv_label
+                raw_path=$(printf '%s' "${line}" | cut -d ' ' -f2)
+                inv_label=
+                case "${raw_path}" in
+                  /ark_lngetinvoice/*) inv_label=$(ark_url_decode "${raw_path#/ark_lngetinvoice/}") ;;
+                esac
+                response=$(ark_lngetinvoice "${inv_label}")
+                returncode=$?
+                ;;
+              *)
+                response='{"error": {"code": -32601, "message": "Method not found"}, "id": "1"}'
+                returncode=1
+                ;;
+            esac
           fi
-          returncode=$?
-          ;;
-        ark_getactivewatches)
-          # GET http://192.168.111.152:8080/ark_getactivewatches
-
-          response=$(ark_getactivewatches)
-          returncode=$?
-          ;;
-        ark_send)
-          # POST http://192.168.111.152:8080/ark_send
-          # BODY {"destination":"ark1...","amount":12345}
-          # BODY {"destination":"ark1...","amount":12345,"eventMessage":"eyJ3aGF0ZXZlciI6MTIzfQo="}
-
-          response=$(ark_send "${line}")
-          returncode=$?
-          ;;
-        ark_board)
-          # POST http://192.168.111.152:8080/ark_board
-          # BODY {"amount":100000,"label":"topup-1","callbackURL":"192.168.111.233:1111/callback"}
-          # BODY {"all":true,"label":"topup-2","callbackURL":"192.168.111.233:1111/callback"}
-
-          response=$(ark_board "${line}")
-          returncode=$?
-          ;;
-        ark_offboard)
-          # POST http://192.168.111.152:8080/ark_offboard
-          # BODY {"vtxos":["..."],"address":"bc1...","label":"exit-1","callbackURL":"192.168.111.233:1111/callback"}
-          # BODY {"all":true,"label":"exit-2","callbackURL":"192.168.111.233:1111/callback"}
-
-          response=$(ark_offboard "${line}")
-          returncode=$?
-          ;;
-        ark_getjob)
-          # GET http://192.168.111.152:8080/ark_getjob/topup-1
-
-          response=$(ark_getjob "$(echo "${line}" | cut -d ' ' -f2 | cut -d '/' -f3)")
-          returncode=$?
-          ;;
-        ark_onchain_getnewaddress)
-          # GET http://192.168.111.152:8080/ark_onchain_getnewaddress
-
-          response=$(ark_onchain_getnewaddress)
-          returncode=$?
-          ;;
-        ark_onchain_getbalance)
-          # GET http://192.168.111.152:8080/ark_onchain_getbalance
-
-          response=$(ark_onchain_getbalance)
-          returncode=$?
-          ;;
-        ark_lnpay)
-          # POST http://192.168.111.152:8080/ark_lnpay
-          # BODY {"destination":"lnbc...","expected_msatoshi":"40000000","expected_description":"order #1"}
-          # BODY {"destination":"user@domain.com","expected_msatoshi":"40000000","eventMessage":"eyJ3aGF0ZXZlciI6MTIzfQo="}
-
-          response=$(ark_lnpay "${line}")
-          returncode=$?
-          ;;
-        ark_lncreateinvoice)
-          # POST http://192.168.111.152:8080/ark_lncreateinvoice
-          # BODY {"msatoshi":"30000000","label":"order-123","description":"Bull order #123","expiry":"900","callbackUrl":"192.168.111.233:1111/callback","eventMessage":"eyJ..."}
-
-          response=$(ark_lncreateinvoice "${line}")
-          returncode=$?
-          ;;
-        ark_lngetinvoice)
-          # GET http://192.168.111.152:8080/ark_lngetinvoice/order-123
-
-          response=$(ark_lngetinvoice "$(echo "${line}" | cut -d ' ' -f2 | cut -d '/' -f3)")
-          returncode=$?
           ;;
         *)
           response='{"error": {"code": -32601, "message": "Method not found"}, "id": "1"}'
           returncode=1
           ;;
       esac
-      response=$(echo "${response}" | jq -Mc)
+      response=$(printf '%s' "${response}" | jq -Mc)
       response_to_client "${response}" ${returncode}
       break
     fi

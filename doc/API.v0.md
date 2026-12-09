@@ -1931,7 +1931,7 @@ Proxy response:
 
 If the bolt11 includes a boltz route hint a liquid network address will be included in the response.  If the bolt11 does not include a boltz route hint, only the original invoice will be returned.
 
-If the bolt11 carries an Ark address in its route hints, the response has that address in `ark_address` (and `liquid_address` is null). When the `ark` feature is installed, only an address of the Ark server the wallet is on is reported. Use `ark_lnpay` to pay from the Ark wallet. `ln_pay` uses Core Lightning and retains its Lightning response and status APIs.
+Use `ark_lnpay` to pay an invoice from the Ark wallet. `ln_pay` pays from Core Lightning.
 
 ```http
 POST http://cyphernode:8888/check_bolt11_mrh
@@ -1959,7 +1959,8 @@ Available when the `ark` feature is installed. The proxy drives a barkd wallet
 on your Ark server. Amounts are in satoshis. Board and offboard take a caller
 `label` that must be unique: a repeated label returns an error without
 running the operation again. `ark_send` works like `spend`: the outcome is in the
-reply and idempotency is the caller's.
+reply and idempotency is the caller's. A `movementId` is barkd's id for the
+movement; ids start over when the wallet is recreated from its seed.
 
 ### Get Ark wallet info
 
@@ -2018,12 +2019,34 @@ Proxy response:
 { "address": "tark1..." }
 ```
 
+### Validate an Ark address
+
+Validates Bech32m encoding, Bark `VERSION_POLICY` (`p`), network prefix (`ark` on mainnet, `tark` on test networks), 4-byte `ArkId` matching the configured Ark server's `server_pubkey`, `Pubkey` VTXO policy, and delivery fields.
+
+```http
+POST http://cyphernode:8888/ark_validateaddress
+with body...
+{"address":"tark1..."}
+```
+
+or `GET http://cyphernode:8888/ark_validateaddress/tark1...`.
+
+Proxy response:
+
+```json
+{ "isvalid": true, "address": "tark1...", "network": "regtest" }
+```
+
+or `{ "isvalid": false }`.
+
 ### Watch an Ark address (called by your application)
 
 Registers a callback for payments received on the address. An Ark receive is
 final as soon as the wallet records it, so there is one callback per received
 payment. The same address can be watched with different callback URLs.
-`eventMessage` is echoed back as given; use base64.
+`eventMessage` is echoed back as given; use base64. A payment is called back
+once per watch, also after the wallet is recreated from its seed: its VTXOs
+identify it.
 
 ```http
 POST http://cyphernode:8888/ark_watch
@@ -2107,6 +2130,11 @@ Funds come from barkd's own on-chain wallet: send to `ark_onchain_getnewaddress`
 first, wait for confirmation, then board. The callback fires once the board is
 confirmed and the coins are spendable.
 
+One board at a time can be without a movement: barkd takes no request id, so
+a board whose reply is lost is found later as the board movement that
+followed its submission. While one is in that state, another board is refused
+with code -32000 and the pending board's `label`.
+
 ```http
 POST http://cyphernode:8888/ark_board
 with body...
@@ -2123,14 +2151,12 @@ Proxy response:
 
 ### Offboard (cooperative exit to on-chain)
 
-Joins the next round. The callback fires once the round has produced the
-offboard transaction; use `watchtxid` on its `txid` for confirmations. Without
-`address`, funds go to barkd's on-chain wallet.
+Creates an out-of-round offboard transaction immediately (2 confirmations on mainnet to settle). The callback fires once the offboard movement completes; use `watchtxid` on its `txid` for confirmations. Without `address`, funds go to barkd's on-chain wallet. With `all`, the job offboards the VTXOs spendable when it is submitted; the job lists them in `vtxos`. The VTXOs an offboard spends identify it in the wallet history.
 
 ```http
 POST http://cyphernode:8888/ark_offboard
 with body...
-{"vtxos":["..."],"address":"tb1q...","label":"exit-1","callbackURL":"192.168.111.233:1111/callback"}
+{"vtxos":["..."],"address":"tb1q...","label":"exit-1","callbackURL":"http://192.168.111.233:1111/callback"}
 ```
 
 or `{"all":true,"address":"tb1q...","label":"exit-2","callbackURL":"..."}`.
@@ -2138,10 +2164,42 @@ or `{"all":true,"address":"tb1q...","label":"exit-2","callbackURL":"..."}`.
 Proxy response:
 
 ```json
-{ "id": 4, "event": "ark_offboard", "label": "exit-1", "status": "pending", "txid": "...", "movementId": 12, "callbackURL": "192.168.111.233:1111/callback" }
+{ "id": 4, "event": "ark_offboard", "label": "exit-1", "status": "pending", "txid": "...", "movementId": 12, "callbackURL": "http://192.168.111.233:1111/callback" }
 ```
 
-Board and offboard callback body:
+### Estimate offboard fee
+
+Estimates the gross amount, fee, and net on-chain output for offboarding specific VTXOs to a Bitcoin address.
+
+```http
+POST http://cyphernode:8888/ark_offboardfee
+with body...
+{"address":"tb1q...","vtxos":["..."]}
+```
+
+Proxy response:
+
+```json
+{ "gross_amount_sat": 200000, "fee_sat": 1200, "net_amount_sat": 198800, "vtxos_spent": ["..."] }
+```
+
+### Refresh coins (delegated round refresh)
+
+Registers specific VTXOs for a delegated refresh with the Ark server (eligible for the next round, or scheduled at optional `height`). barkd also schedules delegated refreshes automatically for coins approaching expiry or exit depth.
+
+```http
+POST http://cyphernode:8888/ark_refresh
+with body...
+{"vtxos":["..."],"label":"refresh-1","callbackURL":"http://192.168.111.233:1111/callback"}
+```
+
+Proxy response:
+
+```json
+{ "id": 5, "event": "ark_refresh", "kind": "refresh", "label": "refresh-1", "status": "pending", "txid": null, "movementId": 13, "vtxos": ["..."], "callbackURL": "http://192.168.111.233:1111/callback" }
+```
+
+Board, offboard, and refresh callback body:
 
 ```json
 { "id": 3, "event": "ark_board", "label": "topup-1", "status": "successful", "txid": "...", "movementId": 9, "vtxos": ["..."], "error": null }
@@ -2154,28 +2212,34 @@ GET http://cyphernode:8888/ark_getjob/topup-1
 ```
 
 A confirmed refusal is stored as `failed` with barkd's message in `error`.
-A timeout or other uncertain result leaves the job `pending`. Look up its
-status with the original label. Repeating the same operation and label
-returns the recorded job without submitting it again. Use a new label only
-after reconciling the first operation and confirming another one is needed.
+A timeout or other uncertain result leaves the job `pending` until Cyphernode
+finds its movement in the wallet history, which sets `movementId`. A board
+with no board movement after an hour, or an offboard with no movement after
+an hour while none of its VTXOs is locked, did not happen and becomes
+`failed`. Look up its status with the original label. Repeating the same
+operation and label returns the recorded job without submitting it again.
+Use a new label only after reconciling the first operation and confirming
+another one is needed.
 
 ### Pay a Lightning invoice from the Ark wallet (called by your application)
 
-Pays a Lightning destination out of the Ark wallet, the Ark equivalent of
-`ln_pay`. The destination is a bolt11 invoice, a BOLT12 offer, a Lightning
-address or an LNURL. `expected_msatoshi` and `expected_description` are
-checked against a bolt11 invoice as `ln_pay` does; the description check
-needs the `lightning` feature. An invoice without amount, an offer, a
-Lightning address or an LNURL is paid for `expected_msatoshi`, which is then
-required. The call waits up to 85 seconds for the outcome. Can supply an
+Pays a bolt11 invoice out of the Ark wallet, the Ark equivalent of `ln_pay`.
+`expected_msatoshi` and `expected_description` are checked against the
+invoice as `ln_pay` does; the description check needs the `lightning`
+feature. An invoice without amount is paid for `expected_msatoshi`, which is
+then required. The call waits up to 85 seconds for the outcome. Can supply an
 eventMessage to be published once the payment is final, base64 encoded.
+
+BOLT12 offers, Lightning addresses and LNURLs are refused: barkd fetches their
+invoice inside the payment call, so a lost reply would leave a payment that
+cannot be followed and a retry could pay a second invoice.
 
 ```http
 POST http://cyphernode:8888/ark_lnpay
 with body...
 {"destination":"lntbs...","expected_msatoshi":40000000,"expected_description":"order #1"}
 or
-{"destination":"user@domain.com","expected_msatoshi":40000000,"eventMessage":"eyJ3aGF0ZXZlciI6MTIzfQo="}
+{"destination":"lntbs...","expected_msatoshi":40000000,"eventMessage":"eyJ3aGF0ZXZlciI6MTIzfQo="}
 ```
 
 `bolt11` is accepted in place of `destination`.
@@ -2197,22 +2261,20 @@ Proxy response:
 `status` is `complete`, `failed`, or `pending` when the outcome is still
 unknown after 85 seconds; follow a pending payment through `ark_getmovement`
 on `movementId` or through the broker message. `amount_sent_msat` includes
-the server's `lightning_send` fee, shown in `ark_getinfo` under
-`ark_info.fees`. An invoice already paid or being paid is reported with
-`already_paid: true` instead of being paid again. A refusal comes back as
-`{"error":{"code":...,"message":...}}` and nothing was sent. Code -32001
-means barkd could not be reached after the request: the outcome is unknown,
-check `ark_listmovements`. Do not retry a payment whose outcome you do not
-know.
+the server's send fee, shown under `ark_info.fees.lightning_send` in
+`ark_getinfo`. Same-server invoices use `ark_info.fees.intra_ark.lightning_send`
+when configured. A recorded or in-flight payment returns `already_paid: true`.
+An error with code -32001 means the payment history could not be verified
+before submission, or the outcome is unknown after submission. The message
+identifies the case. Check `ark_listmovements` and the existing payment
+record before retrying.
 
 With an `eventMessage`, once the payment is final the broker topic `ark_lnpay`
 carries `{"payment_hash":"...","movementId":14,"status":"complete","eventMessage":"eyJ..."}`,
 whether or not the call was still waiting. Cyphernode retries publication
 until the broker acknowledges it. Consumers should deduplicate deliveries
-using the payment hash, movement ID and status. For a BOLT11 invoice, the
-callback is recorded before submitting the payment.
-For an offer or Lightning address, barkd supplies the payment hash only after
-submission, so the callback cannot be recorded until then.
+using the payment hash, movement ID and status. The message is recorded
+before the payment is submitted.
 
 ### Create a Lightning invoice paid into the Ark wallet (called by your application)
 
@@ -2220,8 +2282,9 @@ Like `ln_create_invoice`, with the Ark server's node as payee. `msatoshi` is
 required and must be a whole number of satoshis; `label` must be unique;
 `expiry` is in seconds, optional, and capped by the Ark server's invoice
 expiry. The invoice is issued for the amount requested; what the wallet
-receives is that amount minus the server's `lightning_receive` fee, shown in
-`ark_getinfo` under `ark_info.fees`, and the callback reports both.
+receives is that amount minus the receive fee. Same-server payments use
+`ark_info.fees.intra_ark.lightning_receive` when configured and otherwise use
+`ark_info.fees.lightning_receive`. The callback reports the actual amounts.
 
 ```http
 POST http://cyphernode:8888/ark_lncreateinvoice
@@ -2249,15 +2312,14 @@ GET http://cyphernode:8888/ark_lngetinvoice/order-123
 
 Returns the stored invoice with its `status` (`unpaid`, `paid`, `expired`),
 `movementId`, `amount_received_msat` and `fee_sat`, plus `receive_state`,
-barkd's own state of the receive while it is pending (`null` once settled).
+barkd's own state of the receive (`"settled"` once paid, `null` when forgotten).
 
-### Refresh coins
+### Automatic refresh
 
-barkd refreshes coins on its own: it joins the next round once a coin is
-within 144 blocks (24 hours) of expiry on mainnet, 12 blocks on other networks,
-or has reached the server's exit depth
-limit, and merges other small or deep coins in the same round. Callers do not
-schedule refreshes. `ark_getinfo` tells when the last refresh succeeded.
+barkd also schedules delegated refreshes automatically for coins approaching
+expiry or the server's exit depth limit. Use `ark_refresh` to trigger an
+explicit delegated refresh for specific VTXOs, and `ark_getinfo` to inspect
+`last_refresh`.
 
 ### VTXOs, movements and the on-chain wallet
 

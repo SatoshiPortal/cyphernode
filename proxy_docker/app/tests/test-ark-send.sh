@@ -45,6 +45,7 @@ SQL_MODE=ok
 barkd_call() {
   rm -f "$(barkd_http_code_file)"
   printf '%s %s\n' "${1}" "${2}" >> "${BARKD_LOG}"
+  [ -z "${3:-}" ] || printf 'body %s\n' "${3}" >> "${BARKD_LOG}"
   [ "${1}" != POST ] || printf 'barkd POST %s\n' "${2}" >> "${SQL_LOG}"
   if [ "${LOCK_READ_ONCE:-}" = true ] && [ "${2}" = /wallet/connected ] && [ ! -e "${BARKD_LOG}.read-lock" ]; then
     touch "${BARKD_LOG}.read-lock"
@@ -72,6 +73,7 @@ barkd_call() {
           echo "[${movements}]"; return 0 ;;
         /boards/board-amount) echo '{"funding_tx":{"txid":"txid-b"},"vtxos":["v1"],"movement_id":14}'; return 0 ;;
         /wallet/offboard/vtxos) echo '{"offboard_txid":"txid-o","movement_id":15}'; return 0 ;;
+        /wallet/vtxos) echo "${VTXOS:-[]}"; return 0 ;;
       esac ;;
     down) rm -f "$(barkd_http_code_file)"; return 1 ;;
     down_after)
@@ -79,6 +81,11 @@ barkd_call() {
         /history*) echo '[]'; return 0 ;;
         /wallet/connected) echo '{"connected":true}'; return 0 ;;
         *) rm -f "$(barkd_http_code_file)"; return 1 ;;
+      esac ;;
+    server_error_after)
+      case "${2}" in
+        /history*) echo '[]'; return 0 ;;
+        *) printf 503 > "$(barkd_http_code_file)"; echo '{"message":"service unavailable"}'; return 2 ;;
       esac ;;
     no_history)
       case "${2}" in
@@ -101,8 +108,10 @@ barkd_call() {
 sql() {
   printf '%s\n' "${1}" >> "${SQL_LOG}"
   case "${1}" in
-    "INSERT INTO ark_job (kind, label, callback_url, vtxos, status) VALUES ('board', 'dupjob'"*) ;;
-    "INSERT INTO ark_job (kind, label, callback_url, vtxos, status) VALUES ('offboard', 'dupjob'"*) ;;
+    "SELECT id FROM ark_job WHERE label='dupjob'") printf '29' ;;
+    "SELECT id FROM ark_job WHERE label="*) ;;
+    "SELECT label FROM ark_job WHERE kind='board' AND status='pending' AND movement_id IS NULL"*) printf 'topup-lost' ;;
+    "INSERT INTO ark_job (kind, label, callback_url, vtxos, history_floor, wallet_generation, status) VALUES ('board', 'topup-busy'"*) ;;
     "INSERT INTO ark_job"*)
       [ "${SQL_MODE}" != fail_insert ] || return 1
       printf '9' ;;
@@ -216,8 +225,9 @@ BARKD_MODE=ok
 out=$(ark_board '{"amount":1000,"label":"topup-1","callbackURL":"http://app/job?x=1|2"}')
 check "board records the job before barkd is called" \
   "jqcheck '${out}' '.id == 9 and .txid == \"txid-b\" and .vtxos == [\"v1\"] and .movementId == 14' &&
-   sed -n '1p' '${SQL_LOG}' | grep -q '^INSERT INTO ark_job' &&
-   grep -Fxq 'barkd POST /boards/board-amount' '${SQL_LOG}'"
+   [ \"\$(grep -n '^INSERT INTO ark_job' '${SQL_LOG}' | cut -d: -f1)\" -lt \"\$(grep -n '^barkd POST /boards/board-amount$' '${SQL_LOG}' | cut -d: -f1)\" ]"
+check "board records the history floor and wallet generation with the job" \
+  "grep -Fq \"VALUES ('board', 'topup-1', 'http://app/job?x=1|2', '[]', 5, '', 'pending') ON CONFLICT DO NOTHING RETURNING id\" '${SQL_LOG}'"
 check "board binds the funding txid, VTXOs and movement ID" \
   "grep -Fq \"UPDATE ark_job SET txid='txid-b', vtxos='[\\\"v1\\\"]', movement_id=COALESCE(14, movement_id) WHERE id=9\" '${SQL_LOG}'"
 
@@ -240,6 +250,13 @@ check "definitive board refusal records the failure" \
 : > "${SQL_LOG}"
 : > "${BARKD_LOG}"
 BARKD_MODE=down
+out=$(ark_board '{"amount":1000,"label":"topup-no-history"}')
+check "board without wallet history is refused before anything is recorded" \
+  "jqcheck '${out}' '.error.code == -32001' && ! grep -q '^POST' '${BARKD_LOG}' && ! grep -q 'INSERT INTO ark_job' '${SQL_LOG}'"
+
+: > "${SQL_LOG}"
+: > "${BARKD_LOG}"
+BARKD_MODE=down_after
 out=$(ark_board '{"amount":1000,"label":"topup-timeout"}')
 check "board transport timeout keeps the original label pending" \
   "jqcheck '${out}' '.id == 9 and .label == \"topup-timeout\" and .status == \"pending\" and .error.code == -32001' &&
@@ -248,7 +265,7 @@ check "board transport timeout keeps the original label pending" \
 
 : > "${SQL_LOG}"
 : > "${BARKD_LOG}"
-BARKD_MODE=server_error
+BARKD_MODE=server_error_after
 out=$(ark_offboard '{"vtxos":["original-vtxo"],"label":"exit-server-error"}')
 check "offboard HTTP 503 keeps the original label pending" \
   "jqcheck '${out}' '.id == 9 and .label == \"exit-server-error\" and .status == \"pending\" and .error.code == -32001' &&
@@ -260,7 +277,7 @@ BARKD_MODE=ok
 SQL_MODE=fail_insert
 out=$(ark_board '{"amount":1000,"label":"topup-no-insert"}')
 check "failed job insertion prevents submission" \
-  "jqcheck '${out}' '.error.code == -32002' && [ ! -s '${BARKD_LOG}' ]"
+  "jqcheck '${out}' '.error.code == -32002' && ! grep -q '^POST' '${BARKD_LOG}'"
 
 SQL_MODE=fail_update
 out=$(ark_offboard '{"vtxos":["original-vtxo"],"label":"exit-no-binding"}')
@@ -268,6 +285,39 @@ check "failed receipt binding reports the active offboard pending" \
   "jqcheck '${out}' '.id == 9 and .label == \"exit-no-binding\" and .status == \"pending\" and .error.code == -32001' &&
    [ \"\$(grep -c '^POST /wallet/offboard/vtxos$' '${BARKD_LOG}')\" -eq 1 ]"
 SQL_MODE=ok
+
+: > "${SQL_LOG}"
+: > "${BARKD_LOG}"
+out=$(ark_board '{"amount":1000,"label":"topup-busy"}')
+check "a board is refused while another board has no movement" \
+  "jqcheck '${out}' '.error.code == -32000 and .error.data.label == \"topup-lost\"' && ! grep -q '^POST' '${BARKD_LOG}'"
+
+: > "${SQL_LOG}"
+: > "${BARKD_LOG}"
+out=$(ark_offboard '{"vtxos":["BB:1","aa:0","aa:0"],"label":"exit-list"}')
+check "offboard VTXOs are recorded and sent as one normalized list" \
+  "grep -Fq \"VALUES ('offboard', 'exit-list', NULL, '[\\\"aa:0\\\",\\\"bb:1\\\"]', 5, '', 'pending')\" '${SQL_LOG}' &&
+   grep -Fxq 'body {\"address\":null,\"vtxos\":[\"aa:0\",\"bb:1\"]}' '${BARKD_LOG}'"
+
+out=$(ark_offboard '{"vtxos":["aa:0",7],"label":"exit-bad"}')
+check "offboard refuses a VTXO list with a non-string entry" "jqcheck '${out}' '.error.code == -32602'"
+
+: > "${SQL_LOG}"
+: > "${BARKD_LOG}"
+VTXOS='[{"id":"CC:2","state":{"type":"spendable"}},{"id":"dd:3","state":{"type":"locked"}},{"id":"ee:4","state":{"type":"spendable"}}]'
+out=$(ark_offboard '{"all":true,"address":"tb1qexit","label":"exit-all"}')
+check "offboarding all names the spendable VTXOs before barkd is called" \
+  "jqcheck '${out}' '.status == \"pending\" and .movementId == 15' &&
+   grep -Fq \"VALUES ('offboard', 'exit-all', NULL, '[\\\"cc:2\\\",\\\"ee:4\\\"]', 5, '', 'pending')\" '${SQL_LOG}' &&
+   grep -Fxq 'POST /wallet/offboard/vtxos' '${BARKD_LOG}' && ! grep -q 'offboard/all' '${BARKD_LOG}' &&
+   grep -Fxq 'body {\"address\":\"tb1qexit\",\"vtxos\":[\"cc:2\",\"ee:4\"]}' '${BARKD_LOG}'"
+
+: > "${BARKD_LOG}"
+VTXOS='[{"id":"dd:3","state":{"type":"locked"}}]'
+out=$(ark_offboard '{"all":true,"label":"exit-nothing"}')
+check "offboarding all with nothing spendable sends nothing" \
+  "jqcheck '${out}' '.error.code == -32602' && ! grep -q '^POST' '${BARKD_LOG}'"
+VTXOS=
 
 # --- ark_watch ---------------------------------------------------------------
 
@@ -317,5 +367,164 @@ watch_rc=0
 out=$(ark_watchrequest '{"address":"t'${DEST}'"}') || watch_rc=$?
 check "failed watch insert cannot report success" \
   "[ '${watch_rc}' -ne 0 ] && jqcheck '${out}' '.id == null and .inserted == false'"
+SQL_MODE=ok
+
+# --- callbackURL SSRF / injection validation & uppercase normalization -------
+
+: > "${SQL_LOG}"
+for bad_cb in 'http://proxy:8888/ark_send' 'http://barkd:3000/api/v1/wallet/send' 'http://localhost:8000/cb' 'http://127.0.0.1:8888/cb' 'ftp://app/cb' '--next http://proxy:8888/ark_send' 'http://app/cb" -X POST'; do
+  out=$(ark_watchrequest "$(jq -cn --arg a "t${DEST}" --arg cb "${bad_cb}" '{address: $a, callbackURL: $cb}')")
+  check "ark_watch rejects unsafe callbackURL: ${bad_cb}" \
+    "jqcheck '${out}' '.error.code == -32602' && [ ! -s '${SQL_LOG}' ]"
+done
+
+UPPER_DEST=$(printf 't%s' "${DEST}" | tr 'a-z' 'A-Z')
+out=$(ark_watchrequest "{\"address\":\"${UPPER_DEST}\",\"callbackURL\":\"http://app/cb\"}")
+check "ark_watch accepts uppercase QR Ark address and normalizes to lowercase" \
+  "jqcheck '${out}' '.inserted == true and .address == \"t${DEST}\"' && grep -Fxq 'address=t${DEST}' '${SQL_LOG}'"
+
+# --- ark_validateaddress (real Scuttle 1.0.0 Bech32m test vector) ------------
+
+VEC_SRV="03d2e3205d9fd8fb2d441e9c3aa5e28ac895f7aae68c209ae918e2750861e8ffc1"
+VEC_ADDR="ark1pndckx4ezqqp4cn00sj5cswh7vrhh9vm647qr3ht5a57s4vdp7vrpptxv66x3ehfzqyp4cn00sj5cswh7vrhh9vm647qr3ht5a57s4vdp7vrpptxv66x3ehgjdr0q7"
+VEC_ADDR_UPPER=$(printf '%s' "${VEC_ADDR}" | tr 'a-z' 'A-Z')
+VEC_ADDR_BADCHK="${VEC_ADDR%?}8"
+VEC_ADDR_MIXED="Ark1${VEC_ADDR#ark1}"
+VEC_ADDR_ARKADE="ark1q${VEC_ADDR#ark1p}"
+
+(
+  ARK_NET=bitcoin
+  ARK_PUB=${VEC_SRV}
+  barkd_call() {
+    rm -f "$(barkd_http_code_file)"
+    case "${2}" in
+      /wallet/ark-info)
+        [ -z "${INFO_DOWN:-}" ] || return 1
+        printf '{"network":"%s","server_pubkey":"%s"}' "${ARK_NET}" "${ARK_PUB}"
+        return 0 ;;
+      *) return 1 ;;
+    esac
+  }
+  out=$(ark_validateaddress "{\"address\":\"${VEC_ADDR}\"}")
+  check "ark_validateaddress accepts valid mainnet Scuttle address (POST JSON)" \
+    "jqcheck '${out}' '.isvalid == true and .network == \"bitcoin\" and .address == \"${VEC_ADDR}\"'"
+  out=$(ark_validateaddress "${VEC_ADDR_UPPER}")
+  check "ark_validateaddress accepts valid uppercase QR address (GET) and normalizes" \
+    "jqcheck '${out}' '.isvalid == true and .address == \"${VEC_ADDR}\"'"
+  out=$(ark_validateaddress "{\"address\":\"${VEC_ADDR_BADCHK}\"}")
+  check "ark_validateaddress rejects tampered Bech32m checksum" "jqcheck '${out}' '.isvalid == false'"
+  out=$(ark_validateaddress "{\"address\":\"${VEC_ADDR_MIXED}\"}")
+  check "ark_validateaddress rejects mixed-case Bech32m" "jqcheck '${out}' '.isvalid == false'"
+  out=$(ark_validateaddress "{\"address\":\"${VEC_ADDR_ARKADE}\"}")
+  check "ark_validateaddress rejects Arkade v0 address" "jqcheck '${out}' '.isvalid == false'"
+  ARK_NET=regtest
+  out=$(ark_validateaddress "{\"address\":\"${VEC_ADDR}\"}")
+  check "ark_validateaddress rejects mainnet address on regtest server" "jqcheck '${out}' '.isvalid == false'"
+  ARK_NET=bitcoin
+  ARK_PUB="020000000000000000000000000000000000000000000000000000000000000001"
+  out=$(ark_validateaddress "{\"address\":\"${VEC_ADDR}\"}")
+  check "ark_validateaddress rejects address belonging to a different Ark server" "jqcheck '${out}' '.isvalid == false'"
+  INFO_DOWN=1
+  rc=0
+  out=$(ark_validateaddress "{\"address\":\"${VEC_ADDR}\"}") || rc=$?
+  check "ark_validateaddress returns error (not isvalid=false) when barkd is unreachable" \
+    "[ '${rc}' -ne 0 ] && jqcheck '${out}' '.error.code == 1'"
+  exit ${fail}
+) || fail=1
+
+# --- ark_offboardfee & ark_refresh -------------------------------------------
+
+(
+  barkd_call() {
+    rm -f "$(barkd_http_code_file)"
+    printf '%s %s\n' "${1}" "${2}" >> "${BARKD_LOG}"
+    [ -n "${3:-}" ] && printf 'body %s\n' "${3}" >> "${BARKD_LOG}"
+    case "${2}" in
+      /fees/offboard)
+        echo '{"gross_amount_sat":200000,"fee_sat":1200,"net_amount_sat":198800,"vtxos_spent":["aa:0"]}'
+        return 0 ;;
+      /wallet/refresh/delegated/vtxos)
+        if [ "${REFRESH_MODE:-ok}" = "refused500" ]; then
+          printf 500 > "$(barkd_http_code_file)"
+          echo '{"message":"Failed to store round participation: VTXO not spendable"}'
+          return 2
+        elif [ "${REFRESH_MODE:-ok}" = "unknown500" ]; then
+          printf 500 > "$(barkd_http_code_file)"
+          echo '{"message":"error submitting round participation to server: transport timeout"}'
+          return 2
+        fi
+        echo '{"id":4,"status":{"type":"pending"},"state":"delegated-pending","participation":{"inputs":["aa:0","bb:1"],"outputs":[]},"funding_txid":null}'
+        return 0 ;;
+      /history)
+        if grep -q '^POST /wallet/refresh/delegated/vtxos$' "${BARKD_LOG}"; then
+          echo '[{"id":5,"status":"successful"},{"id":16,"status":"pending","subsystem":{"name":"bark.round","kind":"refresh"},"input_vtxos":["aa:0","bb:1"]}]'
+        else
+          echo '[{"id":5,"status":"successful"}]'
+        fi
+        return 0 ;;
+      *) return 1 ;;
+    esac
+  }
+  : > "${BARKD_LOG}"
+  out=$(ark_offboardfee '{"address":"bcrt1qdest","vtxos":["AA:0","aa:0"]}')
+  check "ark_offboardfee proxies normalized VTXOs to /fees/offboard" \
+    "jqcheck '${out}' '.gross_amount_sat == 200000 and .fee_sat == 1200 and .net_amount_sat == 198800' &&
+     grep -Fxq 'body {\"address\":\"bcrt1qdest\",\"vtxos\":[\"aa:0\"]}' '${BARKD_LOG}'"
+  out=$(ark_offboardfee '{"address":"bcrt1qdest","vtxos":[]}')
+  check "ark_offboardfee refuses empty VTXOs" "jqcheck '${out}' '.error.code == -32602'"
+
+  : > "${BARKD_LOG}"
+  : > "${SQL_LOG}"
+  out=$(ark_refresh '{"vtxos":["AA:0"],"label":"ref-1","callbackURL":"http://app/ref"}')
+  check "ark_refresh records job, posts delegated refresh, and binds superset movement" \
+    "jqcheck '${out}' '.id == 9 and .kind == \"refresh\" and .status == \"pending\" and .movementId == 16 and .vtxos == [\"aa:0\"]' &&
+     grep -Fq \"VALUES ('refresh', 'ref-1', 'http://app/ref', '[\\\"aa:0\\\"]', 5, '', 'pending')\" '${SQL_LOG}' &&
+     grep -Fxq 'POST /wallet/refresh/delegated/vtxos' '${BARKD_LOG}'"
+
+  : > "${SQL_LOG}"
+  REFRESH_MODE=refused500
+  out=$(ark_refresh '{"vtxos":["AA:0"],"label":"ref-500-refused"}')
+  check "ark_refresh marks deterministic HTTP 500 refusal failed" \
+    "jqcheck '${out}' '.error.code == 500' && grep -Fq \"UPDATE ark_job SET status='failed'\" '${SQL_LOG}'"
+
+  : > "${SQL_LOG}"
+  REFRESH_MODE=unknown500
+  out=$(ark_refresh '{"vtxos":["AA:0"],"label":"ref-500-unknown"}')
+  check "ark_refresh keeps transport HTTP 500 outcome unknown (pending)" \
+    "jqcheck '${out}' '.status == \"pending\" and .error.code == -32001' && ! grep -q \"UPDATE ark_job SET status='failed'\" '${SQL_LOG}'"
+  exit ${fail}
+) || fail=1
+
+# --- ark_url_decode, sql.sh dash backslash safety, notify.sh non-wrap --------
+
+check "ark_url_decode decodes percent-encoded labels" \
+  "[ \"\$(ark_url_decode 'ark-treasury%2F12%20a')\" = 'ark-treasury/12 a' ] && ! ark_url_decode 'bad%00null'"
+
+(
+  . ./sql.sh
+  psql() { printf '%s' '{"label":"a\\nb\\tc"}'; }
+  out=$(sql "SELECT 1")
+  check "sql.sh preserves JSON backslash escapes under dash" \
+    "[ \"\$(printf '%s' '${out}' | jq -r '.label')\" = 'a\nb\tc' ]"
+  exit ${fail}
+) || fail=1
+
+(
+  . ./notify.sh
+  mosquitto_rr() {
+    # Verify payload is valid JSON even with quotes in URL and test HTTP 512 non-wrap
+    printf '%s' "$*" | grep -Fq 'cmd' || return 1
+    echo '{"curl_code":0,"http_code":512,"body":""}'
+    return 0
+  }
+  rc=0
+  notify_web 'http://app/cb?q="1"' '{"ok":true}' > /dev/null || rc=$?
+  check "notify_web returns non-zero on HTTP 512 (no mod-256 wrap to 0)" "[ '${rc}' -ne 0 ]"
+  mosquitto_rr() { echo ''; return 1; }
+  rc=0
+  notify_web 'http://app/cb' '{"ok":true}' > /dev/null 2>&1 || rc=$?
+  check "notify_web handles empty timeout reply cleanly without dash error" "[ '${rc}' -ne 0 ]"
+  exit ${fail}
+) || fail=1
 
 exit ${fail}

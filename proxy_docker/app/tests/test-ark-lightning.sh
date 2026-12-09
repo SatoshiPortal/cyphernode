@@ -145,26 +145,32 @@ sql() {
     "INSERT INTO ark_ln_invoice"*) printf '5' ;;
     "UPDATE ark_ln_invoice SET bolt11="*) [ -z "${SQL_FAIL_INVOICE:-}" ] && printf '5' ;;
     "INSERT INTO ark_ln_send "*)
-      if [ ! -f "${STATE}/send_status" ]; then
+      if [ ! -f "${STATE}/send_status" ] || { [ "$(cat "${STATE}/send_status")" = failed ] && [ -f "${STATE}/published" ]; }; then
         printf pending > "${STATE}/send_status"
+        rm -f "${STATE}/published"
         printf '1'
       fi ;;
-    "SELECT status FROM ark_ln_send "*) cat "${STATE}/send_status" ;;
+    "SELECT status FROM ark_ln_send "*) [ -f "${STATE}/send_status" ] && cat "${STATE}/send_status"; true ;;
     "UPDATE ark_ln_send SET status="*)
       if [ ! -f "${STATE}/send_status" ] || [ "$(cat "${STATE}/send_status")" = pending ]; then
         printf '%s' "${1}" | sed -n "s/.*SET status='\([^']*\)'.*/\1/p" > "${STATE}/send_status"
         printf '%s' "${1}" | sed -n "s/.*SET status='[^']*', movement_id=\([0-9][0-9]*\).*/\1/p" > "${STATE}/send_movement"
       fi ;;
     "SELECT row_to_json(t) FROM (SELECT id, payment_hash, movement_id, status, event_message FROM ark_ln_send"*)
-      if [ -f "${STATE}/send_movement" ] && [ ! -f "${STATE}/published" ] && [ -n "${SEND_EVENT:-}" ]; then
+      if [ -f "${STATE}/send_status" ] && [ ! -f "${STATE}/published" ] && [ -n "${SEND_EVENT:-}" ]; then
+        local mv=null
+        [ -s "${STATE}/send_movement" ] && mv=$(cat "${STATE}/send_movement")
         printf '{"id":1,"payment_hash":"%s","movement_id":%s,"status":"%s","event_message":"%s"}' \
-          "${HASH}" "$(cat "${STATE}/send_movement")" "$(cat "${STATE}/send_status")" "${SEND_EVENT}"
+          "${HASH}" "${mv}" "$(cat "${STATE}/send_status")" "${SEND_EVENT}"
       fi ;;
     "UPDATE ark_ln_send SET published=true WHERE id=1"*) touch "${STATE}/published" ;;
     "SELECT COALESCE(json_agg(DISTINCT movement_id)"*) printf '[]' ;;
+    "SELECT COALESCE(MIN(history_floor), -1) FROM ark_job"*) printf '%s' -1 ;;
     "SELECT row_to_json(t) FROM (SELECT id, label, bolt11, payment_hash, callback_url, event_message, amount_sat, received_sat, fee_sat, movement_id FROM ark_ln_invoice WHERE NOT calledback"*)
       [ -f "${STATE}/calledback" ] || printf '{"id":5,"label":"order|123","bolt11":"%s","payment_hash":"%s","callback_url":"http://app/cb?a=1|2","event_message":"ZXZlbnQ=","amount_sat":30000,"received_sat":29840,"fee_sat":160,"movement_id":15}' "${INV}" "${HASH}" ;;
     "UPDATE ark_ln_invoice SET calledback=true, calledback_ts=CURRENT_TIMESTAMP WHERE id=5") touch "${STATE}/calledback" ;;
+    "SELECT row_to_json(t) FROM (SELECT id, label, bolt11, payment_hash, amount_sat, description, expires_at, callback_url, event_message, status, movement_id, received_sat, fee_sat, calledback FROM ark_ln_invoice WHERE label='db-err'"*)
+      return 1 ;;
     "SELECT row_to_json(t) FROM (SELECT id, label, bolt11, payment_hash, amount_sat, description, expires_at, callback_url, event_message, status, movement_id, received_sat, fee_sat, calledback FROM ark_ln_invoice WHERE label='order-123'"*)
       printf '{"id":5,"label":"order-123","bolt11":"%s","payment_hash":"%s","amount_sat":30000,"description":"Bull order #123","expires_at":1762470000,"callback_url":"http://app/cb","event_message":"ZXZlbnQ=","status":"paid","movement_id":15,"received_sat":29840,"fee_sat":160,"calledback":true}' "${INV}" "${HASH}" ;;
     *) ;;
@@ -210,16 +216,15 @@ check "m, n and p multipliers and whole bitcoins" \
   "[ \"\$(ark_bolt11_amount_msat lnbc20m1qqqq)\" = 2000000000 ] && [ \"\$(ark_bolt11_amount_msat lnbcrt2500n1qqqq)\" = 250000 ] && [ \"\$(ark_bolt11_amount_msat lntb100p1qqqq)\" = 10 ] && [ \"\$(ark_bolt11_amount_msat LNBC11QQQQ)\" = 100000000000 ]"
 check "offers, lightning addresses and lnurls are not invoices" \
   "! ark_is_bolt11 lno1qqqq && ! ark_is_bolt11 user@domain.com && ! ark_is_bolt11 lnurl1qqqq && ark_is_bolt11 ${INV}"
-
-( barkd_call() { [ "${BARKD_TIMEOUT:-}" = 20 ] && echo '{"server_pubkey":"02aa"}'; }
-  check "Ark server lookup allows a busy wallet twenty seconds" "[ \"\$(ark_server_pubkey)\" = 02aa ]"
-) || fail=1
+check "bolt11 rejects embedded newlines, leading zeros, sub-msat p amounts, and overflow" \
+  "! ark_is_bolt11 \"${INV}
+extra\" && ! ark_is_bolt11 lnbc010u1qqqq && ! ark_bolt11_amount_msat lnbc010u1qqqq && ! ark_bolt11_amount_msat lntb15p1qqqq && ! ark_bolt11_amount_msat lnbc999999991qqqq"
 
 ( . ./paymentalist.sh
   send_to_paymentalist() { printf '%s' "${2}"; }
-  payload=$(check_bolt11_mrh 'lnbc1"escaped' '' '02aa')
-  check "paymentalist request safely JSON-escapes the invoice" \
-    "[ \"\$(printf '%s' '${payload}' | jq -r '.invoice')\" = 'lnbc1\"escaped' ]"
+  payload=$(check_bolt11_mrh 'lnbc1"escaped' 'bitcoin')
+  check "paymentalist request safely JSON-escapes the invoice and sends no ark_server_pubkey" \
+    "[ \"\$(printf '%s' '${payload}' | jq -r '.invoice')\" = 'lnbc1\"escaped' ] && [ \"\$(printf '%s' '${payload}' | jq 'has(\"ark_server_pubkey\")')\" = false ]"
 ) || fail=1
 
 # --- ark_lnpay ---------------------------------------------------------------
@@ -234,8 +239,11 @@ check "amount mismatch is refused from the invoice itself, before barkd is calle
 out=$(ark_lnpay '{"destination":"'${NOAMOUNT}'"}')
 check "amount-less invoice without expected_msatoshi is refused" "jqcheck '${out}' '.error.code == -32602'"
 
-out=$(ark_lnpay '{"destination":"user@domain.com"}')
-check "lightning address without expected_msatoshi is refused" "jqcheck '${out}' '.error.code == -32602'"
+for destination in user@domain.com lno1qqqq lnurl1dp68gurn8ghj7um9; do
+  out=$(ark_lnpay '{"destination":"'${destination}'","expected_msatoshi":"40000000"}')
+  check "${destination} is refused before barkd is called: only BOLT11 invoices are paid" \
+    "jqcheck '${out}' '.error.code == -32602 and .error.message == \"destination must be a BOLT11 invoice\"' && ! grep -q 'lightning/pay' '${BARKD_LOG}'"
+done
 
 out=$(ark_lnpay '{"destination":"'${NOAMOUNT}'","expected_msatoshi":"1500"}')
 check "expected_msatoshi that is not whole satoshis is refused" "jqcheck '${out}' '.error.code == -32602'"
@@ -251,7 +259,8 @@ check "paid invoice is complete with the preimage, amounts and movement from his
 check "the invoice amount is not sent to barkd" "grep -q '^POST /lightning/pay {\"destination\":\"${INV}\"}$' '${BARKD_LOG}'"
 check "the send state was polled until paid" "[ \"\$(grep -c '^GET /lightning/sends/${HASH}' '${BARKD_LOG}')\" -eq 3 ]"
 check "without local CLN decode, barkd binds the invoice before submitting it" \
-  "grep -q \"VALUES ('${HASH}', '${INV}', 'ZXZlbnQ=', 'pending', -1)\" '${SQL_LOG}'"
+  "grep -q \"VALUES ('${HASH}', '${INV}', 'ZXZlbnQ=', 'pending', -1, '')\" '${SQL_LOG}' &&
+   [ \"\$(grep -n \"^GET /lightning/sends/${INV} \" '${BARKD_LOG}' | head -1 | cut -d: -f1)\" -lt \"\$(grep -n '^POST /lightning/pay' '${BARKD_LOG}' | cut -d: -f1)\" ]"
 ark_do_callbacks
 check "the outcome is recorded and published once" \
   "grep -q \"UPDATE ark_ln_send SET status='complete', movement_id=14\" '${SQL_LOG}' && [ \"\$(grep -c '^ark_lnpay ' '${MQTT_LOG}')\" -eq 1 ] && grep -q '^ark_lnpay {\"payment_hash\":\"${HASH}\",\"movementId\":14,\"status\":\"complete\",\"eventMessage\":\"ZXZlbnQ=\"}$' '${MQTT_LOG}'"
@@ -277,7 +286,7 @@ MOVEMENT_STATUS=successful
 reset
 out=$(OLD_FAILED=1 ark_lnpay '{"destination":"'${INV}'"}')
 check "a failed movement from a previous attempt cannot finish the retry" \
-  "jqcheck '${out}' '.status == \"pending\" and .movementId == null' && grep -q \"'pending', 14)\" '${SQL_LOG}' && ! grep -q \"UPDATE ark_ln_send SET status='failed'\" '${SQL_LOG}'"
+  "jqcheck '${out}' '.status == \"pending\" and .movementId == null' && grep -q \"'pending', 14, '')\" '${SQL_LOG}' && ! grep -q \"UPDATE ark_ln_send SET status='failed'\" '${SQL_LOG}'"
 
 reset
 out=$(ark_lnpay '{"destination":"'${NOAMOUNT}'","expected_msatoshi":"40000000"}')
@@ -289,11 +298,6 @@ upper_invoice=$(printf '%s' "${INV}" | tr 'a-z' 'A-Z')
 out=$(ark_lnpay "{\"destination\":\"${upper_invoice}\"}")
 check "uppercase BOLT11 is normalized before barkd and history lookup" \
   "jqcheck '${out}' '.status == \"complete\" and .destination == \"${INV}\"' && grep -q '^POST /lightning/pay {\"destination\":\"${INV}\"}$' '${BARKD_LOG}'"
-
-reset
-out=$(ark_lnpay '{"destination":"user@domain.com","expected_msatoshi":"40000000"}')
-check "lightning address is paid for expected_msatoshi and looked up by hash in the full history" \
-  "jqcheck '${out}' '.status == \"complete\" and .destination == \"user@domain.com\"' && grep -q '^POST /lightning/pay {\"destination\":\"user@domain.com\",\"amount_sat\":40000}$' '${BARKD_LOG}' && ! grep -q '^GET /history?' '${BARKD_LOG}' && grep -q '^GET /history ' '${BARKD_LOG}'"
 
 reset
 PREPAID=1
@@ -356,10 +360,10 @@ SQL_FAIL_SEND=
 
 reset
 FEATURE_LIGHTNING=false SQL_FAIL_SEND=1
-out=$(ark_lnpay '{"destination":"user@domain.com","expected_msatoshi":"1000000","eventMessage":"ZXZlbnQ="}')
+out=$(ark_lnpay '{"destination":"'${INV}'","eventMessage":"ZXZlbnQ="}')
 rc=$?
-check "failed post-submission SQL insert reports an unknown outcome" \
-  "[ ${rc} -eq 1 ] && jqcheck '${out}' '.error.code == -32001 and (.error.message | contains(\"outcome unknown\"))' && grep -q '^POST /lightning/pay' '${BARKD_LOG}'"
+check "without CLN too, a failed insert of the payment row prevents the payment" \
+  "[ ${rc} -eq 1 ] && jqcheck '${out}' '.error.code == -32002 and (.error.message | contains(\"nothing was sent\"))' && ! grep -q '^POST /lightning/pay' '${BARKD_LOG}'"
 SQL_FAIL_SEND= FEATURE_LIGHTNING=true
 
 reset
@@ -422,7 +426,7 @@ check "unknown invoice label" "jqcheck '${out}' '.error.code == -32602'"
 reset
 ark_process_movement "${receive_movement}"
 check "lightning receive marks the invoice paid with the net amount and fee" \
-  "grep -q \"UPDATE ark_ln_invoice SET status='paid', movement_id=15, received_sat=29840, fee_sat=160 WHERE payment_hash='${HASH}' AND status <> 'paid'\" '${SQL_LOG}' && ! grep -q 'INSERT INTO ark_receive' '${SQL_LOG}'"
+  "grep -q \"UPDATE ark_ln_invoice SET status='paid', movement_id=15, wallet_generation='', received_sat=29840, fee_sat=160 WHERE payment_hash='${HASH}' AND status <> 'paid'\" '${SQL_LOG}' && ! grep -q 'INSERT INTO ark_receive' '${SQL_LOG}'"
 
 NOTIFY_FAIL=1
 ark_do_callbacks
@@ -471,10 +475,7 @@ check "catch-up processes the send movement" \
   "grep -q \"UPDATE ark_ln_send SET status='complete', movement_id=14\" '${SQL_LOG}'"
 PREPAID=
 
-# --- an invoice paid on its Ark address ---------------------------------------
-
-# barkd pays it with an arkoor: no Lightning send exists, and the movement is
-# a bark.arkoor send to the invoice.
+# A historical outgoing movement can name the invoice without proving a Lightning send.
 arkoor_movement='{"id":21,"status":"successful","subsystem":{"name":"bark.arkoor","kind":"send"},"metadata":{},"offchain_fee_sat":0,"sent_to":[{"destination":{"type":"invoice","value":"'${INV}'"},"amount_sat":1000}]}'
 (
   barkd_call() {
@@ -490,49 +491,104 @@ arkoor_movement='{"id":21,"status":"successful","subsystem":{"name":"bark.arkoor
   }
   reset
   out=$(ark_lnpay "{\"bolt11\":\"${INV}\",\"expected_msatoshi\":1000000}")
-  check "an invoice paid on its Ark address is complete, without a preimage" \
-    "jqcheck '${out}' '.status == \"complete\" and .movementId == 21 and .payment_preimage == null and .amount_msat == 1000000 and .amount_sent_msat == 1000000'"
-  check "its send row is marked complete" "grep -q \"UPDATE ark_ln_send SET status='complete', movement_id=21\" '${SQL_LOG}'"
-  reset
-  SEND_EVENT=ZXZlbnQ=
+  check "a transfer without a Lightning receipt leaves the payment pending" \
+    "jqcheck '${out}' '.status == \"pending\" and .movementId == null' && ! grep -q \"SET status='complete'\" '${SQL_LOG}'"
   ark_process_movement "${arkoor_movement}"
-  ark_do_callbacks
-  check "movement loop closes and publishes an Ark-address invoice payment" \
-    "grep -q \"invoice=${INV}\" '${SQL_LOG}' && grep -q \"UPDATE ark_ln_send SET status='complete', movement_id=21\" '${SQL_LOG}' && [ \"\$(grep -c '^ark_lnpay ' '${MQTT_LOG}')\" -eq 1 ]"
+  check "a generic transfer callback cannot settle a Lightning payment" \
+    "! grep -q \"SET status='complete'\" '${SQL_LOG}'"
   reset
   PREPAID=1
-  out=$(ark_lnpay "{\"bolt11\":\"${INV}\",\"expected_msatoshi\":1000000}")
-  check "paying it again reports it already paid and pays nothing" \
-    "jqcheck '${out}' '.status == \"complete\" and .already_paid == true' && ! grep -q '^POST /lightning/pay' '${BARKD_LOG}'"
+  out=$(ark_lnpay "{\"bolt11\":\"${INV}\"}" 2>/dev/null)
+  check "unknown wallet history prevents resubmitting the invoice" \
+    "jqcheck '${out}' '.error.code == -32001' && ! grep -q '^POST /lightning/pay' '${BARKD_LOG}'"
+  printf 'complete' > "${STATE}/send_status"
+  rc=0
+  out=$(ark_lnpay "{\"bolt11\":\"${INV}\"}" 2>/dev/null) || rc=$?
+  check "a recorded complete payment is returned with exit 0 without resubmission" \
+    "[ '${rc}' -eq 0 ] && jqcheck '${out}' '.status == \"complete\" and .already_paid and .payment_preimage == null' && ! grep -q '^POST /lightning/pay' '${BARKD_LOG}'"
+  printf 'pending' > "${STATE}/send_status"
+  rc=0
+  out=$(ark_lnpay "{\"bolt11\":\"${INV}\"}" 2>/dev/null) || rc=$?
+  check "a recorded pending payment is returned with exit 1 without resubmission" \
+    "[ '${rc}' -ne 0 ] && jqcheck '${out}' '.status == \"pending\" and .already_paid and .payment_preimage == null' && ! grep -q '^POST /lightning/pay' '${BARKD_LOG}'"
+  native=$(send_movement successful)
+  arkoor_movement="${arkoor_movement},${native}"
+  out=$(ark_lnpay "{\"bolt11\":\"${INV}\"}")
+  check "a native receipt preserves proof and fees when history also has another transfer" \
+    "jqcheck '${out}' '.status == \"complete\" and .payment_preimage == \"${PRE}\" and .amount_sent_msat == 1077000' && ! grep -q '^POST /lightning/pay' '${BARKD_LOG}'"
   exit ${fail}
 ) || fail=1
 PREPAID=
 
-# --- invoices with an Ark address route hint -----------------------------------
+# --- Scuttle 1.0.0 HTTP 500 wrapped refusal, canceled, SSRF, DB errors -------
+
+(
+  barkd_call() {
+    rm -f "$(barkd_http_code_file)"
+    printf '%s %s %s\n' "${1}" "${2}" "${3:-}" >> "${BARKD_LOG}"
+    case "${2}" in
+      /wallet/connected) echo '{"connected":true}'; return 0 ;;
+      /lightning/pay)
+        printf 500 > "$(barkd_http_code_file)"
+        echo '{"message":"Failed to pay invoice: Insufficient money available. Needed 5000 sat, but only 1000 sat is available"}'
+        return 2 ;;
+      "/lightning/sends/${INV}") printf '{"payment_hash":"%s"}' "${HASH}"; return 0 ;;
+      /history*) echo '[]'; return 0 ;;
+    esac
+  }
+  reset
+  SEND_EVENT=ZXZlbnQ=
+  out=$(ark_lnpay "{\"bolt11\":\"${INV}\",\"expected_msatoshi\":1000000,\"eventMessage\":\"ZXZlbnQ=\"}")
+  check "HTTP 500 wrapped insufficient funds is refused, marked failed, and publishes immediately" \
+    "jqcheck '${out}' '.error.code == 500' && grep -q '^insufficientfunds ' '${MQTT_LOG}' &&
+     grep -q \"UPDATE ark_ln_send SET status='failed'\" '${SQL_LOG}' && grep -q '^ark_lnpay ' '${MQTT_LOG}'"
+  reset
+  printf 'failed' > "${STATE}/send_status"
+  MQTT_FAIL=1
+  SEND_EVENT=ZXZlbnQ=
+  rc=0
+  out=$(ark_lnpay "{\"bolt11\":\"${INV}\",\"expected_msatoshi\":1000000}" 2>/dev/null) || rc=$?
+  check "unpublished prior failed payment never returns already_paid HTTP 200" \
+    "[ '${rc}' -ne 0 ] && jqcheck '${out}' '.error.code == -32002 and (.already_paid // false) == false'"
+  exit ${fail}
+) || fail=1
+
+reset
+out=$(ark_lncreateinvoice '{"msatoshi":"30000000","label":"ssrf-inv","callbackUrl":"http://proxy:8888/ark_send"}')
+check "ark_lncreateinvoice rejects internal callbackUrl SSRF before SQL" \
+  "jqcheck '${out}' '.error.code == -32602' && ! grep -q 'INSERT INTO ark_ln_invoice' '${SQL_LOG}'"
+
+reset
+out=$(ark_lncreateinvoice '{"msatoshi":"30000000","label":"no-exp-inv"}')
+check "ark_lncreateinvoice sets default expires_at when FEATURE_LIGHTNING=false and expiry omitted" \
+  "jqcheck '${out}' '.expires_at != null and .expires_at > 1700000000'"
+
+reset
+out=$(ark_lngetinvoice db-err)
+check "ark_lngetinvoice surfaces database errors instead of invoice not found" \
+  "jqcheck '${out}' '.error.code == -32002'"
+
+reset
+ark_process_movement '{"id":19,"status":"canceled","subsystem":{"name":"bark.lightning_receive","kind":"receive"},"metadata":{"payment_hash":"'${HASH}'"}}'
+check "canceled lightning receive marks unpaid invoice expired" \
+  "grep -Fq \"UPDATE ark_ln_invoice SET status='expired', movement_id=19\" '${SQL_LOG}'"
+
+# --- ordinary Core Lightning payments ----------------------------------------
 
 # ln_pay itself, with the stubs put back over what its file defines.
 . ./call_lightningd.sh
 ln_call_lightningd() {
   printf '%s\n' "$*" >> "${CLN_LOG}"
-  local routes='[]'
-  [ "${HINT_MODE:-none}" = ark ] && routes='[[{"short_channel_id":"6386283x65536x0"}]]'
-  echo "{\"type\":\"bolt11 invoice\",\"valid\":true,\"payment_hash\":\"${HASH}\",\"amount_msat\":${CLN_AMOUNT},\"description\":\"shape\",\"routes\":${routes}}"
+  echo "{\"type\":\"bolt11 invoice\",\"valid\":true,\"payment_hash\":\"${HASH}\",\"amount_msat\":${CLN_AMOUNT},\"description\":\"shape\",\"routes\":[]}"
 }
 ln_listpays() {
   echo '{"pays":[{"status":"complete","payment_hash":"cln"}]}'
 }
 
-# A route hint does not change the Core Lightning contract of ln_pay.
 ark_lnpay() { touch "${STATE}/ark_lnpay"; return 1; }
 
 reset
-FEATURE_ARK=true HINT_MODE=ark
-out=$(ln_pay "{\"bolt11\":\"${INV}\",\"destination\":\"ignored\",\"expected_msatoshi\":1000000}")
-check "ln_pay with an Ark hint keeps the Core Lightning result" \
-  "jqcheck '${out}' '.payment_hash == \"cln\"' && [ ! -f '${STATE}/ark_lnpay' ] && grep -q '^decode ${INV}' '${CLN_LOG}'"
-
-reset
-HINT_MODE=none
+FEATURE_ARK=true
 out=$(ln_pay "{\"bolt11\":\"${INV}\",\"expected_msatoshi\":1000000}")
 check "ordinary ln_pay retains the Core Lightning result" \
   "jqcheck '${out}' '.payment_hash == \"cln\"' && [ ! -f '${STATE}/ark_lnpay' ]"

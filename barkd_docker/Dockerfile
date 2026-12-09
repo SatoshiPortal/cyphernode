@@ -6,17 +6,22 @@
 FROM rust:1-bookworm AS builder
 
 ARG SCUTTLE_REPO=https://github.com/SatoshiPortal/scuttle.git
-ARG SCUTTLE_COMMIT=109f090ca69da13f5df3ffb8ff3ab345bc3f097b
+ARG SCUTTLE_1_0_0_COMMIT=6951fb2b54a42ec53a7a146a435c41c224b4bcd8
+ARG SCUTTLE_COMMIT=${SCUTTLE_1_0_0_COMMIT}
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git clang pkg-config libssl-dev protobuf-compiler \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
-RUN git clone ${SCUTTLE_REPO} . && git checkout --detach ${SCUTTLE_COMMIT}
+RUN git init . \
+ && git fetch --depth=1 "${SCUTTLE_REPO}" "${SCUTTLE_COMMIT}" \
+ && git checkout --detach FETCH_HEAD
 
 # No web UI and no swagger UI: the proxy is the only client.
-RUN cargo build --release --locked -p bark-cli --bin barkd \
+# Scuttle's published binaries use the Bark crate version plus the release tag.
+RUN if [ "$(git rev-parse HEAD)" = "$SCUTTLE_1_0_0_COMMIT" ]; then export BARK_VERSION=0.9.0-scuttle.1.0.0; fi \
+ && cargo build --release --locked -p bark-cli --bin barkd --bin bark --bin bark-cli \
       --no-default-features --features tls-webpki-roots,sqlite-bundled
 
 FROM debian:bookworm-slim
@@ -25,7 +30,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl jq sqlite3 \
  && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /src/target/release/barkd /usr/local/bin/barkd
+COPY --from=builder /src/target/release/barkd /src/target/release/bark /src/target/release/bark-cli /usr/local/bin/
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 

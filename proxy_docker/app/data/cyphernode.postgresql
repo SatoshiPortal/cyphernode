@@ -293,13 +293,18 @@ CREATE TABLE IF NOT EXISTS ark_receive (
   address VARCHAR NOT NULL,
   amount_sat BIGINT NOT NULL,
   vtxos VARCHAR,
+  wallet_generation VARCHAR NOT NULL DEFAULT '',
   calledback BOOLEAN DEFAULT FALSE,
   calledback_ts TIMESTAMP,
   callback_failures INTEGER DEFAULT 0,
   inserted_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_ark_receive_movement_watch ON ark_receive (movement_id, ark_watching_id);
+ALTER TABLE ark_receive ADD COLUMN IF NOT EXISTS wallet_generation VARCHAR NOT NULL DEFAULT '';
+DROP INDEX IF EXISTS idx_ark_receive_movement_watch;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ark_receive_generation_movement_watch ON ark_receive (wallet_generation, movement_id, ark_watching_id);
 CREATE INDEX IF NOT EXISTS idx_ark_receive_calledback ON ark_receive (calledback);
+CREATE INDEX IF NOT EXISTS idx_ark_receive_watching_id ON ark_receive (ark_watching_id);
+CREATE INDEX IF NOT EXISTS idx_ark_receive_cb_pending ON ark_receive (callback_failures, id) WHERE NOT calledback;
 
 CREATE TABLE IF NOT EXISTS ark_job (
   id SERIAL PRIMARY KEY,
@@ -309,6 +314,8 @@ CREATE TABLE IF NOT EXISTS ark_job (
   txid VARCHAR,
   vtxos VARCHAR,
   movement_id INTEGER,
+  history_floor INTEGER,
+  wallet_generation VARCHAR NOT NULL DEFAULT '',
   status VARCHAR NOT NULL,
   error VARCHAR,
   calledback BOOLEAN DEFAULT FALSE,
@@ -316,8 +323,18 @@ CREATE TABLE IF NOT EXISTS ark_job (
   callback_failures INTEGER DEFAULT 0,
   inserted_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+ALTER TABLE ark_job ADD COLUMN IF NOT EXISTS history_floor INTEGER;
+ALTER TABLE ark_job ADD COLUMN IF NOT EXISTS wallet_generation VARCHAR NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_ark_job_status ON ark_job (status);
 CREATE INDEX IF NOT EXISTS idx_ark_job_movement ON ark_job (movement_id);
+CREATE INDEX IF NOT EXISTS idx_ark_job_gen_movement ON ark_job (wallet_generation, movement_id);
+-- A board is found in the wallet history as the board movement after its
+-- floor, which identifies it only while no other board is unresolved.
+-- Scoped to history_floor IS NOT NULL so pre-upgrade rows do not fail migration
+-- or permanently lock boarding.
+DROP INDEX IF EXISTS idx_ark_job_unresolved_board;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ark_job_unresolved_board ON ark_job (wallet_generation)
+  WHERE kind = 'board' AND status = 'pending' AND movement_id IS NULL AND history_floor IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS ark_ln_invoice (
   id SERIAL PRIMARY KEY,
@@ -331,6 +348,7 @@ CREATE TABLE IF NOT EXISTS ark_ln_invoice (
   event_message VARCHAR,
   status VARCHAR NOT NULL,
   movement_id INTEGER,
+  wallet_generation VARCHAR NOT NULL DEFAULT '',
   received_sat BIGINT,
   fee_sat BIGINT,
   calledback BOOLEAN DEFAULT FALSE,
@@ -338,6 +356,7 @@ CREATE TABLE IF NOT EXISTS ark_ln_invoice (
   callback_failures INTEGER DEFAULT 0,
   inserted_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+ALTER TABLE ark_ln_invoice ADD COLUMN IF NOT EXISTS wallet_generation VARCHAR NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_ark_ln_invoice_payment_hash ON ark_ln_invoice (payment_hash);
 CREATE INDEX IF NOT EXISTS idx_ark_ln_invoice_status ON ark_ln_invoice (status);
 CREATE INDEX IF NOT EXISTS idx_ark_ln_invoice_calledback ON ark_ln_invoice (calledback);
@@ -348,11 +367,15 @@ CREATE TABLE IF NOT EXISTS ark_ln_send (
   destination VARCHAR,
   event_message VARCHAR,
   movement_id INTEGER,
+  wallet_generation VARCHAR NOT NULL DEFAULT '',
   status VARCHAR NOT NULL,
   published BOOLEAN DEFAULT FALSE,
   inserted_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 ALTER TABLE ark_ln_send ADD COLUMN IF NOT EXISTS destination VARCHAR;
+ALTER TABLE ark_ln_send ADD COLUMN IF NOT EXISTS wallet_generation VARCHAR NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_ark_ln_send_published_status ON ark_ln_send (published, status);
+CREATE INDEX IF NOT EXISTS idx_ark_ln_send_destination_status ON ark_ln_send (destination, status);
 
 INSERT INTO cyphernode_props (property, value, category)
 SELECT 'ark_last_pushed_at', '', 'ark'
@@ -360,5 +383,8 @@ WHERE NOT EXISTS (SELECT 1 FROM cyphernode_props WHERE property = 'ark_last_push
 INSERT INTO cyphernode_props (property, value, category)
 SELECT 'ark_history_floor', '0', 'ark'
 WHERE NOT EXISTS (SELECT 1 FROM cyphernode_props WHERE property = 'ark_history_floor');
+INSERT INTO cyphernode_props (property, value, category)
+SELECT 'ark_wallet_generation', '', 'ark'
+WHERE NOT EXISTS (SELECT 1 FROM cyphernode_props WHERE property = 'ark_wallet_generation');
 
 COMMIT;

@@ -27,19 +27,26 @@ its own (`needs_refresh_sat` stays up, every refresh fails "unusable inputs").
 A wallet created again from its own seed takes the server's view and
 recovers what the server still owes it:
 
-1. Stop barkd. Keep a copy of the datadir.
+1. Wait until no payment, board or offboard is in progress (`ark_getjob`
+   shows none `pending`), then stop barkd. Keep a copy of the datadir.
 2. Move the datadir aside and make a new one with only `auth_token` and
    `config.toml` copied from the old one.
-3. Start barkd and create the wallet from the seed in the old datadir's
-   `mnemonic` file:
-   `POST /api/v1/wallet/create` with
-   `{"network":"<net>","mnemonic":"<words>","birthday_height":<height>,"force":true}`
-   (birthday height: a block before the wallet's first board).
-4. The new wallet numbers its movements from 1 again. In Cyphernode's
-   database set `ark_history_floor` and `ark_history_seen` to `0`,
-   `ark_history_pending` to `[]`, and `ark_last_pushed_at` to the empty string
-   (`cyphernode_props`), then restart the proxy. Receives
-   already called back keep their rows; a new movement that reuses an old
-   movement id for the same watched address is not called back again.
+3. Next to the datadir (in the Ark data path), write `restore.json`:
+   `{"mnemonic":"<words>","birthday_height":<height>}`, with the words from
+   the old datadir's `mnemonic` file and a block before the wallet's first
+   board.
+4. Start barkd. Finding no wallet, it creates one from `restore.json`
+   instead of a new seed, then deletes the file.
+
+The new wallet numbers its movements from 1 again. barkd starts a new wallet
+generation, and the proxy restarts its history cursors and keeps older
+movement ids apart. Payments already called back are recognized by their
+VTXOs and not called back again.
 
 Do both on a quiet wallet: no sends, boards or offboards in flight.
+
+Before upgrading an existing wallet, finish any pending invoice payments
+made by direct Ark transfer and reconcile their callbacks with the previous
+adapter. Keep the payment journal when switching versions. A historical
+outgoing transfer to the invoice without a Lightning receipt requires
+reconciliation before the adapter will submit that invoice again.

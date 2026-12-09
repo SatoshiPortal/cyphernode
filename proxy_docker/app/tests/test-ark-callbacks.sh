@@ -16,21 +16,27 @@ TRACING=
 BARKD_URL=stub
 BARKD_CURL_CFG=/dev/null
 BARKD_TOKEN_FILE=/dev/null
+GENERATION_FILE=$(mktemp)
+rm -f "${GENERATION_FILE}"
+BARKD_GENERATION_FILE=${GENERATION_FILE}
 TOR_ADDR_WATCH_WEBHOOKS=
 TOR_TXID_WATCH_WEBHOOKS=
 
 . ./ark_manage_missed.sh
-trap 'rm -f "${SQL_LOG}" "${NOTIFY_LOG}"; rm -rf "${ARK_LOCK_DIR}"' EXIT
+trap 'rm -f "${SQL_LOG}" "${NOTIFY_LOG}" "${GENERATION_FILE}"; rm -rf "${ARK_LOCK_DIR}"' EXIT
 
 # --- stubs -------------------------------------------------------------------
 
-# Watch 7 on ark1receiver with a callback; board job 3 waits for vtxo "v-board".
+# Watch 7 on ark1receiver with a callback. UNRESOLVED_FLOOR is the lowest
+# history floor of the jobs without a movement, STALE_OFFBOARDS how many of
+# those offboards are past the resolve delay.
 # Labels and callback URLs contain the psql field separator on purpose.
 sql() {
   printf '%s\n' "${1}" >> "${SQL_LOG}"
   case "${1}" in
-    "UPDATE ark_job SET "*"movement_id=5"*) [ -z "${FAIL_WRITE:-}" ] || return 1 ;;
-    "SELECT id, vtxos FROM ark_job WHERE status='pending' AND kind='board' AND movement_id IS NULL") printf '3|["v-board"]' ;;
+    "SELECT COALESCE(MIN(history_floor), -1) FROM ark_job"*) printf '%s' "${UNRESOLVED_FLOOR:--1}" ;;
+    "SELECT COUNT(*) FROM ark_job WHERE kind='offboard'"*) printf '%s' "${STALE_OFFBOARDS:-0}" ;;
+    "SELECT COUNT(*) FROM ark_job WHERE kind='refresh'"*) printf '%s' "${STALE_REFRESHES:-0}" ;;
     "SELECT row_to_json(t) FROM (SELECT r.id, w.callback_url"*)
       printf '{"id":11,"callback_url":"http://app/cb?a=1|2","label":"order|42","event_message":"ZXZlbnQ=","address":"ark1receiver","amount_sat":12345,"movement_id":9,"vtxos":"[\\"v-recv\\"]","expected_amount_sat":12345}' ;;
     "SELECT row_to_json(t) FROM (SELECT id, kind, label, callback_url"*)
@@ -45,6 +51,9 @@ sql() {
 
 sql_params() {
   printf '%s\n' "$@" >> "${SQL_LOG}"
+  case "${*}" in
+    *"UPDATE ark_job SET status="*-v\ movement=5*) [ -z "${FAIL_WRITE:-}" ] || return 1 ;;
+  esac
 }
 
 notify_web() {
@@ -53,16 +62,20 @@ notify_web() {
   return 0
 }
 
-# Movement 6 is still pending.
+# Movement 6 is still pending. EXTRA_MOVEMENTS adds to the history;
+# NEW_GENERATION is written as the wallet generation while history is read.
 barkd_call() {
   printf '%s %s\n' "${1}" "${2}" >> "${SQL_LOG}"
   case "${2}" in
     /history*)
+      [ -z "${NEW_GENERATION:-}" ] || printf '%s' "${NEW_GENERATION}" > "${GENERATION_FILE}"
       echo '[{"id":4,"status":"successful","sent_to":[],"received_on":[],"output_vtxos":[]},
              {"id":5,"status":"successful","sent_to":[{"destination":{"type":"ark","value":"ark1payee"},"amount_sat":500}],"received_on":[],"output_vtxos":[]},
              {"id":6,"status":"pending","sent_to":[],"received_on":[],"output_vtxos":[]},
-             {"id":8,"status":"successful","sent_to":[{"destination":{"type":"ark","value":"ark1payee"},"amount_sat":500}],"received_on":[],"output_vtxos":[]}]'
+             {"id":8,"status":"successful","sent_to":[{"destination":{"type":"ark","value":"ark1payee"},"amount_sat":500}],"received_on":[],"output_vtxos":[]}'"${EXTRA_MOVEMENTS:-}"']'
       return 0 ;;
+    /wallet/vtxos) echo '[{"id":"AA:0","state":{"type":"locked"}},{"id":"bb:1","state":{"type":"spendable"}}]'; return 0 ;;
+    /wallet/rounds) echo '[{"id":1,"status":{"type":"pending"},"participation":{"inputs":["rr:0"]}}]'; return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -92,28 +105,53 @@ check "pending movements are ignored" "! grep -q 'INSERT INTO ark_receive' '${SQ
 ark_process_movement "${receive}"
 check "received movement is recorded once per watch" \
   "[ \"\$(grep -c 'INSERT INTO ark_receive' '${SQL_LOG}')\" -eq 1 ] && grep -q '^movement=9$' '${SQL_LOG}' && grep -q '^address=ark1receiver$' '${SQL_LOG}'"
-check "offboard jobs are matched by movement id" \
-  "grep -q \"UPDATE ark_job SET status='successful', error=NULL, movement_id=9 WHERE status='pending' AND movement_id=9\" '${SQL_LOG}'"
-check "board jobs are matched by their vtxo ids" \
-  "grep -q \"UPDATE ark_job SET status='successful', error=NULL, movement_id=9 WHERE id=3 AND status='pending'\" '${SQL_LOG}'"
+check "a receive is keyed by wallet generation and skipped only when all its VTXOs were already recorded" \
+  "grep -Fq 'ON CONFLICT (wallet_generation, movement_id, ark_watching_id) DO NOTHING' '${SQL_LOG}' &&
+   grep -Fq \"COALESCE(NULLIF(r.vtxos, ''), '[]')::jsonb ? v.vid\" '${SQL_LOG}' &&
+   grep -Fxq 'vtxos=[\"v-recv\",\"v-board\"]' '${SQL_LOG}' && grep -Fxq 'generation=' '${SQL_LOG}'"
+check "jobs bound to the movement are completed in its wallet generation" \
+  "grep -Fq \"UPDATE ark_job SET status=:'job_status',\" '${SQL_LOG}' &&
+   grep -Fxq 'job_status=successful' '${SQL_LOG}' && grep -Fxq 'movement=9' '${SQL_LOG}' && grep -Fxq 'generation=' '${SQL_LOG}'"
+check "a receive movement is not bound to a job" "! grep -q 'UPDATE ark_job SET movement_id' '${SQL_LOG}'"
 
 : > "${SQL_LOG}"
-failed='{"id":12,"status":"failed","subsystem":{"name":"bark.board","kind":"board"},"sent_to":[],"received_on":[],"output_vtxos":["v-board"]}'
+failed='{"id":12,"status":"failed","subsystem":{"name":"bark.board","kind":"board"},"metadata":{"chain_anchor":"txboard:0"},"sent_to":[],"received_on":[],"input_vtxos":[],"output_vtxos":["v-board"]}'
 ark_process_movement "${failed}"
-check "failed movement fails its matching board without recording a receive" \
-  "grep -q \"UPDATE ark_job SET status='failed', error='Ark movement failed', movement_id=12 WHERE id=3 AND status='pending'\" '${SQL_LOG}' && ! grep -q 'INSERT INTO ark_receive' '${SQL_LOG}'"
-check "failed movement fails a matching offboard, allowing its callback" \
-  "grep -q \"UPDATE ark_job SET status='failed', error='Ark movement failed', movement_id=12 WHERE status='pending' AND movement_id=12\" '${SQL_LOG}'"
+check "a board movement is offered with txid and outputs to the board without a movement above its floor" \
+  "grep -Fq \"UPDATE ark_job SET movement_id=:'movement'::integer,\" '${SQL_LOG}' && grep -Fxq 'kind=board' '${SQL_LOG}' &&
+   grep -Fxq 'movement=12' '${SQL_LOG}' && grep -Fxq 'txid=txboard' '${SQL_LOG}' && grep -Fxq 'outputs=[\"v-board\"]' '${SQL_LOG}' && grep -Fq 'history_floor < :' '${SQL_LOG}'"
+check "failed movement fails its job without recording a receive" \
+  "grep -Fq \"UPDATE ark_job SET status=:'job_status',\" '${SQL_LOG}' && grep -Fxq 'job_status=failed' '${SQL_LOG}' &&
+   grep -Fxq 'job_error=Ark movement failed' '${SQL_LOG}' && grep -Fxq 'movement=12' '${SQL_LOG}' && ! grep -q 'INSERT INTO ark_receive' '${SQL_LOG}'"
+
+: > "${SQL_LOG}"
+canceled='{"id":14,"status":"canceled","subsystem":{"name":"bark.round","kind":"refresh"},"metadata":{"funding_txid":"txrnd"},"sent_to":[],"received_on":[],"input_vtxos":["RR:1","rr:0"],"output_vtxos":[]}'
+ark_process_movement "${canceled}"
+check "a refresh movement binds via superset containment and canceled status fails the job" \
+  "grep -Fxq 'kind=refresh' '${SQL_LOG}' && grep -Fxq 'txid=txrnd' '${SQL_LOG}' &&
+   grep -Fq \":'inputs'::jsonb @> COALESCE(NULLIF(vtxos, ''), '[]')::jsonb\" '${SQL_LOG}' &&
+   grep -Fxq 'job_status=failed' '${SQL_LOG}' && grep -Fxq 'job_error=Ark movement canceled' '${SQL_LOG}'"
+
+: > "${SQL_LOG}"
+offboard='{"id":13,"status":"pending","subsystem":{"name":"bark.offboard","kind":"offboard"},"metadata":{"offboard_txid":"txoff"},"sent_to":[],"received_on":[],"input_vtxos":["BB:1","aa:0"],"output_vtxos":[]}'
+ark_process_movement "${offboard}"
+check "an offboard movement is offered with its VTXOs and txid while still pending" \
+  "grep -Fxq 'kind=offboard' '${SQL_LOG}' && grep -Fxq 'inputs=[\"aa:0\",\"bb:1\"]' '${SQL_LOG}' &&
+   grep -Fxq 'txid=txoff' '${SQL_LOG}' &&
+   grep -Fq \"COALESCE(NULLIF(vtxos, ''), '[]')::jsonb = :'inputs'::jsonb\" '${SQL_LOG}' && ! grep -q 'SET status=' '${SQL_LOG}'"
 
 # --- callbacks ---------------------------------------------------------------
 
+: > "${SQL_LOG}"
 ark_do_callbacks
 check "receive callback keeps labels and URLs containing the field separator" \
   "grep -q '^http://app/cb?a=1|2 {\"id\":11,\"event\":\"ark_receive\",\"address\":\"ark1receiver\",\"label\":\"order|42\",\"eventMessage\":\"ZXZlbnQ=\",\"amount_sat\":12345,\"expectedAmount\":12345,\"movementId\":9,\"vtxos\":\\[\"v-recv\"\\]}$' '${NOTIFY_LOG}'"
 check "job callback names the kind, label, txid and movement id" \
   "grep -q '^http://app/job {\"id\":3,\"event\":\"ark_board\",\"label\":\"topup-1\",\"status\":\"successful\",\"txid\":\"txid-b\",\"movementId\":9,\"vtxos\":\\[\"v-board\"\\],\"error\":null}$' '${NOTIFY_LOG}'"
-check "delivered callbacks are marked" \
-  "grep -q 'UPDATE ark_receive SET calledback=true' '${SQL_LOG}' && grep -q 'UPDATE ark_job SET calledback=true' '${SQL_LOG}'"
+check "delivered callbacks are marked and MQTT publish runs before HTTP callbacks with failure cap and ordering" \
+  "grep -q 'UPDATE ark_receive SET calledback=true' '${SQL_LOG}' && grep -q 'UPDATE ark_job SET calledback=true' '${SQL_LOG}' &&
+   grep -Fq 'COALESCE(r.callback_failures, 0) < 20 ORDER BY COALESCE(r.callback_failures, 0) ASC, r.id ASC LIMIT 25' '${SQL_LOG}' &&
+   [ \"\$(grep -n 'FROM ark_ln_send' '${SQL_LOG}' | head -n1 | cut -d: -f1)\" -lt \"\$(grep -n 'FROM ark_receive r JOIN' '${SQL_LOG}' | head -n1 | cut -d: -f1)\" ]"
 
 # --- catch-up ----------------------------------------------------------------
 
@@ -122,20 +160,55 @@ ark_manage_missed
 check "catch-up stops below the oldest pending movement" \
   "grep -q '^floor=5$' '${SQL_LOG}'"
 check "catch-up processes final movements above the floor" \
-  "grep -q 'movement_id=8' '${SQL_LOG}'"
+  "grep -Fxq 'movement=8' '${SQL_LOG}'"
 check "catch-up remembers the highest movement seen and the pending ones" \
   "grep -q '^seen=8$' '${SQL_LOG}' && grep -Fxq 'pending=[6]' '${SQL_LOG}' && [ \"\$(grep -c 'INSERT INTO cyphernode_props' '${SQL_LOG}')\" -eq 1 ]"
+check "catch-up records the wallet generation it read history from" \
+  "grep -Fq \"property='ark_wallet_generation' AND value IS DISTINCT FROM :'generation'\" '${SQL_LOG}' && grep -Fxq 'generation=' '${SQL_LOG}'"
+check "catch-up without unresolved jobs neither binds nor fails any" \
+  "! grep -q 'UPDATE ark_job SET movement_id' '${SQL_LOG}' && ! grep -q \"SET status='failed'\" '${SQL_LOG}'"
+
+: > "${SQL_LOG}"
+UNRESOLVED_FLOOR=6 STALE_OFFBOARDS=1 STALE_REFRESHES=1 EXTRA_MOVEMENTS=',{"id":3,"status":"successful","subsystem":{"name":"bark.board"}},{"id":9,"status":"pending","subsystem":{"name":"bark.board"}},{"id":7,"status":"pending","subsystem":{"name":"bark.offboard"},"input_vtxos":["x:0"]},{"id":11,"status":"pending","subsystem":{"name":"bark.round","kind":"refresh"},"input_vtxos":["r:0"]}' ark_manage_missed
+check "catch-up offers pending board, offboard and refresh movements above the lowest unresolved floor, oldest first" \
+  "[ \"\$(grep -c \"UPDATE ark_job SET movement_id=:'movement'::integer,\" '${SQL_LOG}')\" -eq 3 ] &&
+   [ \"\$(grep -E '^movement=(7|9|11)$' '${SQL_LOG}' | tr '\\n' ' ')\" = 'movement=7 movement=9 movement=11 ' ]"
+check "a board still without a movement after the resolve delay is failed" \
+  "grep -Fq \"UPDATE ark_job SET status='failed', error='No board movement appeared in the wallet history; nothing was boarded' WHERE kind='board' AND status='pending' AND movement_id IS NULL AND history_floor IS NOT NULL AND wallet_generation='' AND inserted_ts < CURRENT_TIMESTAMP - INTERVAL '3600 seconds'\" '${SQL_LOG}'"
+check "an offboard without a movement is failed only if none of its VTXOs is locked" \
+  "grep -Fq \"NOT COALESCE(NULLIF(vtxos, ''), '[]')::jsonb ?| ARRAY(SELECT jsonb_array_elements_text(:\" '${SQL_LOG}' && grep -Fxq 'locked=[\"aa:0\"]' '${SQL_LOG}'"
+check "a stale refresh is failed only if none of its VTXOs is locked or in a pending round" \
+  "grep -Fq 'kind='\''refresh'\'' AND status='\''pending'\''' '${SQL_LOG}' && grep -Fxq 'held=[\"aa:0\",\"rr:0\"]' '${SQL_LOG}'"
+
+: > "${SQL_LOG}"
+EXTRA_MOVEMENTS=',{"id":10,"status":"canceled","subsystem":{"name":"bark.offboard"},"input_vtxos":["c:0"]}' ark_manage_missed
+check "catch-up processes canceled movements above the floor" \
+  "grep -Fxq 'movement=10' '${SQL_LOG}' && grep -Fxq 'job_error=Ark movement canceled' '${SQL_LOG}'"
+
+: > "${SQL_LOG}"
+NEW_GENERATION=0a1b ark_manage_missed
+check "catch-up stops when the wallet generation changes while it reads history" \
+  "! grep -q 'ark_wallet_generation' '${SQL_LOG}' && ! grep -q 'INSERT INTO cyphernode_props' '${SQL_LOG}'"
+: > "${SQL_LOG}"
+ark_manage_missed
+check "the next catch-up runs in the new generation" \
+  "grep -Fxq 'generation=0a1b' '${SQL_LOG}' && grep -Fq \"wallet_generation='0a1b'\" '${SQL_LOG}'"
+printf 'not-hex' > "${GENERATION_FILE}"
+: > "${SQL_LOG}"
+check "an unreadable wallet generation stops the catch-up before history" \
+  "! ark_manage_missed && ! grep -q 'GET /history' '${SQL_LOG}'"
+rm -f "${GENERATION_FILE}"
 
 # A second catch-up with nothing new must not replay movement 8 (final, already
 # seen) while movement 6 is still pending.
 : > "${SQL_LOG}"
 FLOOR=5 SEEN=8 PENDING='[6]' ark_manage_missed
 check "catch-up does not replay movements it already processed" \
-  "! grep -q 'movement_id=8' '${SQL_LOG}'"
+  "! grep -Fxq 'movement=8' '${SQL_LOG}'"
 
 : > "${SQL_LOG}"
 FLOOR=5 SEEN=8 PENDING='[6]' BOUND_JOBS='[4]' ark_manage_missed
-check "a pending job bound below the cursor is reconciled" "grep -q 'movement_id=4' '${SQL_LOG}'"
+check "a pending job bound below the cursor is reconciled" "grep -Fxq 'movement=4' '${SQL_LOG}'"
 
 : > "${SQL_LOG}"
 check "catch-up leaves the cursor unchanged after a failed movement write" \

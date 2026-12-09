@@ -47,14 +47,247 @@ ark_database_locked() {
     grep -qi 'database is locked'
 }
 
-ARK_ADDRESS_PATTERN='\A(ark|tark)1[ac-hj-np-z02-9]{20,}\z'
+# barkd's entrypoint gives each wallet database it creates a new generation
+# and publishes it next to the bearer token. Movement ids start over in a new
+# database, so a stored movement id is only compared within its generation.
+# A wallet created before generations existed has the empty generation.
+ark_wallet_generation() {
+  local file=${BARKD_GENERATION_FILE:-${BARKD_TOKEN_FILE%/*}/wallet_generation}
+  local generation
+  [ -e "${file}" ] || return 0
+  generation=$(cat "${file}") || return 1
+  case "${generation}" in *[!0-9a-f]*) return 1 ;; esac
+  printf '%s' "${generation}"
+}
+
+# The highest movement id in the wallet history, 0 when it is empty.
+ark_history_top() {
+  local history
+  history=$(ark_barkd_read /history) || return 1
+  printf '%s' "${history}" | jq -er 'if type == "array" then [.[].id] | max // 0 else empty end'
+}
+
+ARK_ADDRESS_PATTERN='\A((ark|tark)1[ac-hj-np-z02-9]{20,}|(ARK|TARK)1[AC-HJ-NP-Z02-9]{20,})\z'
 
 ark_is_address() {
   jq -en --arg address "${1}" --arg pattern "${ARK_ADDRESS_PATTERN}" '$address | test($pattern)' > /dev/null
 }
 
 ark_request_address() {
-  printf '%s' "${1}" | jq -er --arg pattern "${ARK_ADDRESS_PATTERN}" '.address | strings | select(test($pattern))'
+  printf '%s' "${1}" | jq -er --arg pattern "${ARK_ADDRESS_PATTERN}" '.address | strings | select(test($pattern)) | ascii_downcase'
+}
+
+# ark_is_valid_callback_url <url>
+# Rejects non-HTTP(S) schemes, whitespace/quotes/control chars, leading '-',
+# and internal Cyphernode container hosts (preventing watcher-to-spender SSRF).
+ark_is_valid_callback_url() {
+  local url=${1} host
+  [ -n "${url}" ] || return 1
+  jq -en --arg u "${url}" '
+    $u | test("\\Ahttps?://[^\\s\"'\''\\\\<>\\x00-\\x1f\\x7f]+\\z")
+    and (startswith("-") | not)' > /dev/null || return 1
+  [ "${ARK_ALLOW_INTERNAL_CALLBACKS:-false}" = "true" ] && return 0
+  host=$(printf '%s' "${url}" | jq -Rr '
+    sub("^https?://"; "")
+    | split("/")[0] | split("?")[0] | split("#")[0]
+    | sub("^[^@]*@"; "")
+    | if startswith("[") then (split("]")[0] | ltrimstr("[")) else split(":")[0] end
+    | ascii_downcase')
+  [ -n "${host}" ] || return 1
+  case "${host}" in
+    proxy|barkd|bitcoin|bitcoind|elements|elementsd|lightning|lightningd|paymentalist|gatekeeper|broker|postgres|notifier|otsclient|tor|localhost|0.0.0.0|::1|127.*)
+      return 1 ;;
+  esac
+  return 0
+}
+
+# ark_validate_address_payload <address> <network> <server_pubkey>
+# Validates a Bark Bech32m Ark address (VERSION_POLICY = 1, network HRP,
+# 4-byte ArkId = SHA256(server_pubkey)[0..4], Pubkey VTXO policy, and
+# delivery entries matching bark::Wallet::validate_arkoor_address).
+ark_validate_address_payload() {
+  local raw=${1} network=${2} pubkey=${3}
+  local addr hrp expected_hrp data len payload_len
+  local chk=1 v b i c acc=0 bits=0 byte
+  local expected_ark_id actual_ark_id=''
+  local byte_count=0 bytes=''
+  local nonzero k deliv_count=0 has_mailbox=0 dlen dtype d0 d1
+
+  ark_is_address "${raw}" || return 1
+  case "${network}" in
+    bitcoin|mainnet) expected_hrp=ark ;;
+    testnet|testnet4|signet|regtest|mutinynet) expected_hrp=tark ;;
+    *) return 1 ;;
+  esac
+  case "${pubkey}" in
+    02*|03*) [ "${#pubkey}" -eq 66 ] || return 1 ;;
+    *) return 1 ;;
+  esac
+  case "${pubkey}" in *[!0-9a-fA-F]*) return 1 ;; esac
+  expected_ark_id=$(printf '%s' "${pubkey}" | xxd -r -p | sha256sum | cut -c1-8)
+
+  addr=$(printf '%s' "${raw}" | tr 'A-Z' 'a-z')
+  hrp=${addr%%1*}
+  data=${addr#*1}
+  [ "${hrp}" = "${expected_hrp}" ] || return 1
+  len=${#data}
+  [ "${len}" -ge 8 ] || return 1
+
+  if [ "${hrp}" = "ark" ]; then
+    set -- 3 3 3 0 1 18 11
+  else
+    set -- 3 3 3 3 0 20 1 18 11
+  fi
+  for v in "$@"; do
+    b=$((chk >> 25))
+    chk=$((((chk & 0x1ffffff) << 5) ^ v))
+    [ $((b & 1)) -ne 0 ] && chk=$((chk ^ 0x3b6a57b2))
+    [ $((b & 2)) -ne 0 ] && chk=$((chk ^ 0x26508e6d))
+    [ $((b & 4)) -ne 0 ] && chk=$((chk ^ 0x1ea119fa))
+    [ $((b & 8)) -ne 0 ] && chk=$((chk ^ 0x3d4233dd))
+    [ $((b & 16)) -ne 0 ] && chk=$((chk ^ 0x2a1462b3))
+  done
+
+  payload_len=$((len - 6))
+  i=0
+  while [ -n "${data}" ]; do
+    c=${data%${data#?}}
+    data=${data#?}
+    case "${c}" in
+      q) v=0 ;;  p) v=1 ;;  z) v=2 ;;  r) v=3 ;;  y) v=4 ;;  9) v=5 ;;  x) v=6 ;;  8) v=7 ;;
+      g) v=8 ;;  f) v=9 ;;  2) v=10 ;; t) v=11 ;; v) v=12 ;; d) v=13 ;; w) v=14 ;; 0) v=15 ;;
+      s) v=16 ;; 3) v=17 ;; j) v=18 ;; n) v=19 ;; 5) v=20 ;; 4) v=21 ;; k) v=22 ;; h) v=23 ;;
+      c) v=24 ;; e) v=25 ;; 6) v=26 ;; m) v=27 ;; u) v=28 ;; a) v=29 ;; 7) v=30 ;; l) v=31 ;;
+      *) return 1 ;;
+    esac
+
+    b=$((chk >> 25))
+    chk=$((((chk & 0x1ffffff) << 5) ^ v))
+    [ $((b & 1)) -ne 0 ] && chk=$((chk ^ 0x3b6a57b2))
+    [ $((b & 2)) -ne 0 ] && chk=$((chk ^ 0x26508e6d))
+    [ $((b & 4)) -ne 0 ] && chk=$((chk ^ 0x1ea119fa))
+    [ $((b & 8)) -ne 0 ] && chk=$((chk ^ 0x3d4233dd))
+    [ $((b & 16)) -ne 0 ] && chk=$((chk ^ 0x2a1462b3))
+
+    if [ "${i}" -eq 0 ]; then
+      # VERSION_POLICY (Fe32::P = 1); rejects Arkade v0 (q = 0) and unknown versions.
+      [ "${v}" -eq 1 ] || return 1
+    elif [ "${i}" -lt "${payload_len}" ]; then
+      acc=$(((acc << 5) | v))
+      bits=$((bits + 5))
+      while [ "${bits}" -ge 8 ]; do
+        bits=$((bits - 8))
+        byte=$(((acc >> bits) & 255))
+        if [ "${byte_count}" -lt 4 ]; then
+          actual_ark_id="${actual_ark_id}$(printf '%02x' "${byte}")"
+        else
+          bytes="${bytes} ${byte}"
+        fi
+        byte_count=$((byte_count + 1))
+      done
+    fi
+    i=$((i + 1))
+  done
+
+  # Bech32m constant 0x2bc830a3 = 734539939
+  [ "${chk}" -eq 734539939 ] || return 1
+  [ "${bits}" -lt 5 ] || return 1
+  [ $((acc & ((1 << bits) - 1))) -eq 0 ] || return 1
+  [ "${byte_count}" -ge 5 ] || return 1
+  [ "${actual_ark_id}" = "${expected_ark_id}" ] || return 1
+
+  # Policy: CompactSize(34), VTXO_POLICY_PUBKEY(0x00), compressed pubkey (0x02|0x03 + 32B non-zero).
+  set -- ${bytes}
+  [ "$#" -ge 35 ] || return 1
+  [ "$1" -eq 34 ] || return 1
+  [ "$2" -eq 0 ] || return 1
+  [ "$3" -eq 2 ] || [ "$3" -eq 3 ] || return 1
+  shift 3
+  nonzero=0; k=0
+  while [ "${k}" -lt 32 ]; do
+    [ "$1" -ne 0 ] && nonzero=1
+    shift
+    k=$((k + 1))
+  done
+  [ "${nonzero}" -eq 1 ] || return 1
+
+  # Deliveries: zero or more CompactSize-prefixed entries to exact EOF.
+  # Empty is allowed; non-empty must include at least one valid ServerMailbox (0x01).
+  while [ "$#" -gt 0 ]; do
+    deliv_count=$((deliv_count + 1))
+    dlen=$1; shift
+    if [ "${dlen}" -eq 253 ]; then
+      [ "$#" -ge 2 ] || return 1
+      d0=$1; d1=$2; shift 2
+      dlen=$((d0 | (d1 << 8)))
+    elif [ "${dlen}" -gt 253 ]; then
+      return 1
+    fi
+    [ "${dlen}" -ge 1 ] && [ "$#" -ge "${dlen}" ] || return 1
+    dtype=$1; shift
+    dlen=$((dlen - 1))
+    if [ "${dtype}" -eq 1 ]; then
+      [ "${dlen}" -eq 33 ] || return 1
+      [ "$1" -eq 2 ] || [ "$1" -eq 3 ] || return 1
+      shift
+      nonzero=0; k=0
+      while [ "${k}" -lt 32 ]; do
+        [ "$1" -ne 0 ] && nonzero=1
+        shift
+        k=$((k + 1))
+      done
+      [ "${nonzero}" -eq 1 ] || return 1
+      has_mailbox=1
+    else
+      shift "${dlen}"
+    fi
+  done
+
+  if [ "${deliv_count}" -gt 0 ] && [ "${has_mailbox}" -eq 0 ]; then
+    return 1
+  fi
+  return 0
+}
+
+# ark_validateaddress: {"address":"ark1..."} or bare address string
+ark_validateaddress() {
+  trace "Entering ark_validateaddress()..."
+
+  local input=${1} address info returncode network pubkey
+  case "${input}" in
+    '{'*)
+      address=$(printf '%s' "${input}" | jq -r 'if (.address | type) == "string" then .address else "" end' 2>/dev/null)
+      ;;
+    *)
+      address=${input}
+      ;;
+  esac
+
+  info=$(ark_barkd_read /wallet/ark-info)
+  returncode=$?
+  if [ "${returncode}" -ne 0 ]; then
+    barkd_error "${returncode}" "${info}"
+    return 1
+  fi
+  network=$(printf '%s' "${info}" | jq -r '.network // empty' 2>/dev/null)
+  pubkey=$(printf '%s' "${info}" | jq -r '.server_pubkey // empty' 2>/dev/null)
+  if [ -z "${network}" ] || [ -z "${pubkey}" ]; then
+    echo '{"error":{"code":-32001,"message":"Ark server info unavailable"}}'
+    return 1
+  fi
+
+  if [ -n "${address}" ] && ark_validate_address_payload "${address}" "${network}" "${pubkey}"; then
+    jq -cn --arg a "$(printf '%s' "${address}" | tr 'A-Z' 'a-z')" --arg n "${network}" \
+      '{isvalid: true, address: $a, network: $n}'
+  else
+    echo '{"isvalid":false}'
+  fi
+  return 0
+}
+
+ark_is_insufficient_funds() {
+  printf '%s' "${1}" | jq -r '.message // .error // empty' 2>/dev/null |
+    grep -qi 'insufficient money available'
 }
 
 ark_getinfo() {
@@ -171,6 +404,24 @@ ark_onchain_getbalance() {
   ark_barkd_get /onchain/balance
 }
 
+# ark_offboardfee: {"address":"bc1...","vtxos":["<vtxo_id>",...]}
+ark_offboardfee() {
+  trace "Entering ark_offboardfee()..."
+
+  local request=${1} address vtxos body
+  address=$(printf '%s' "${request}" | jq -r 'if (.address | type) == "string" then .address else empty end')
+  if [ -z "${address}" ]; then
+    echo '{"error":{"code":-32602,"message":"address is required"}}'
+    return 1
+  fi
+  vtxos=$(printf '%s' "${request}" | jq -ce '.vtxos | select(type == "array" and length > 0 and all(.[]; type == "string")) | map(ascii_downcase) | unique') || {
+    echo '{"error":{"code":-32602,"message":"vtxos must be a non-empty list"}}'
+    return 1
+  }
+  body=$(jq -cn --arg a "${address}" --argjson v "${vtxos}" '{address: $a, vtxos: $v}')
+  ark_barkd_post /fees/offboard "${body}" retry_address
+}
+
 # ark_send: {"destination":"ark1...","amount":12345,"eventMessage":"eyJ..."}
 #
 # Like spend: one call, one payment, the outcome in the reply. barkd does not
@@ -198,6 +449,7 @@ ark_send() {
     echo '{"error":{"code":-5,"message":"Invalid Ark address"}}'
     return 1
   fi
+  destination=$(printf '%s' "${destination}" | tr 'A-Z' 'a-z')
 
   # barkd reports a lost server connection as an invalid address.
   connected=$(ark_barkd_read /wallet/connected)
@@ -234,13 +486,11 @@ ark_send() {
       echo '{"error":{"code":-32001,"message":"Ark payment outcome unknown after a wallet lock; check ark_listmovements"}}'
       return 1
     fi
-    message=$(printf '%s' "${response}" | jq -r '.message // empty' 2>/dev/null)
-    case "${message}" in
-      "Insufficient money available"*)
-        trace "[ark_send] mosquitto_pub -h broker -t insufficientfunds"
-        mosquitto_pub -h broker -t insufficientfunds -m "$(jq -cn --arg m "${message}" '{method: "ark_send", error: $m}')"
-        ;;
-    esac
+    message=$(printf '%s' "${response}" | jq -r '.message // .error // empty' 2>/dev/null)
+    if ark_is_insufficient_funds "${response}"; then
+      trace "[ark_send] mosquitto_pub -h broker -t insufficientfunds"
+      mosquitto_pub -h broker -t insufficientfunds -m "$(jq -cn --arg m "${message}" '{method: "ark_send", error: $m}')"
+    fi
     barkd_error "${returncode}" "${response}"
     return 1
   fi
@@ -261,30 +511,76 @@ ark_send() {
 }
 
 # ark_find_send_movement <destination> <amount> <floor>
-# The one successful movement after the floor that paid amount to the
-# destination; nothing when there is none or more than one.
+# The one successful (or in-flight pending) movement after the floor that paid
+# amount to the destination; nothing when there is none or more than one.
 ark_find_send_movement() {
   ark_barkd_read "/history?type=ark&value=${1}" | jq -r --arg d "${1}" --argjson a "${2}" --argjson f "${3}" '
-    [ .[] | select(.status == "successful" and .id > $f)
-      | select(any(.sent_to[]; .destination.type == "ark" and .destination.value == $d and .amount_sat == $a)) ]
+    [ .[] | select((.status == "successful" or .status == "pending") and .id > $f)
+      | select(any(.sent_to[]; .destination.type == "ark" and (.destination.value | ascii_downcase) == $d and .amount_sat == $a)) ] as $matches
+    | ([$matches[] | select(.status == "successful")]) as $ok
+    | if ($ok | length) == 1 then $ok[0].id
+      elif ($ok | length) == 0 and ($matches | length) == 1 then $matches[0].id
+      else empty end'
+}
+
+# ark_find_refresh_movement <vtxos json array> <floor>
+# Best-effort lookup of the delegated refresh movement created above floor
+# whose input_vtxos is a superset of the requested vtxos.
+ark_find_refresh_movement() {
+  ark_barkd_read /history | jq -r --argjson v "${1}" --argjson f "${2}" '
+    [ .[] | select(.id > $f and .subsystem.name == "bark.round" and .subsystem.kind == "refresh")
+      | ([.input_vtxos[]? | ascii_downcase]) as $in
+      | select(all($v[]; . as $req | $in | index($req) != null)) ]
     | if length == 1 then .[0].id else empty end'
+}
+
+# ark_job_prepare <kind> <label>
+# Sets generation and floor for a new job, the highest movement id before it
+# is submitted. A job whose reply is lost is found later among the movements
+# above its floor. Returns 2 when the label is already recorded.
+ark_job_prepare() {
+  local existing
+  if [ -z "${2}" ]; then
+    echo '{"error":{"code":-32602,"message":"label is required"}}'
+    return 1
+  fi
+  existing=$(sql "SELECT id FROM ark_job WHERE label='$(sql_quote "${2}")'") || {
+    echo '{"error":{"code":-32002,"message":"Could not read Ark jobs"}}'
+    return 1
+  }
+  [ -z "${existing}" ] || return 2
+  generation=$(ark_wallet_generation) || {
+    echo '{"error":{"code":-32002,"message":"Ark wallet generation unreadable; nothing was sent"}}'
+    return 1
+  }
+  floor=$(ark_history_top) || {
+    echo '{"error":{"code":-32001,"message":"Ark payment history unavailable; nothing was sent"}}'
+    return 1
+  }
 }
 
 # ark_board: {"amount":100000,"label":"topup-1","callbackURL":"..."} or {"all":true,...}
 #
 # The job is recorded before barkd is called so a repeated label cannot board
-# twice. A refusal leaves the job failed with barkd's message.
+# twice. A refusal leaves the job failed with barkd's message. barkd takes
+# no request id, so a board whose reply is lost is identified as the board
+# movement above its floor: only one board at a time may be without a
+# movement.
 ark_board() {
   trace "Entering ark_board()..."
 
   local request=${1}
-  local amount all label callback_url
+  local amount all label callback_url generation floor
   local response returncode txid vtxos movement_id id
 
   amount=$(printf '%s' "${request}" | jq -r '.amount // empty')
   all=$(printf '%s' "${request}" | jq -r '.all // false')
   label=$(printf '%s' "${request}" | jq -r '.label // empty')
   callback_url=$(printf '%s' "${request}" | jq -r '.callbackURL // empty')
+  if [ -n "${callback_url}" ] && ! ark_is_valid_callback_url "${callback_url}"; then
+    echo '{"error":{"code":-32602,"message":"Invalid callbackURL"}}'
+    return 1
+  fi
 
   if [ "${all}" != "true" ]; then
     case "${amount}" in
@@ -294,10 +590,17 @@ ark_board() {
         ;;
     esac
   fi
-  id=$(ark_job_insert board "${label}" "${callback_url}")
+  ark_job_prepare board "${label}"
   case $? in
     0) ;;
     2) ark_getjob "${label}" board; return $? ;;
+    *) return 1 ;;
+  esac
+  id=$(ark_job_insert board "${label}" "${callback_url}" '[]' "${floor}" "${generation}")
+  case $? in
+    0) ;;
+    2) ark_getjob "${label}" board; return $? ;;
+    3) ark_job_busy "${generation}"; return 1 ;;
     *) printf '%s' "${id}"; return 1 ;;
   esac
 
@@ -327,39 +630,62 @@ ark_board() {
 }
 
 # ark_offboard: {"vtxos":["..."],"address":"bc1...","label":"exit-1","callbackURL":"..."} or {"all":true,...}
+#
+# The VTXOs an offboard spends identify it in the wallet history, so they are
+# recorded with the job before barkd is called. Offboarding all is
+# offboarding every spendable VTXO, named here for that reason.
 ark_offboard() {
   trace "Entering ark_offboard()..."
 
   local request=${1}
-  local vtxos all address label callback_url body
+  local vtxos all address label callback_url body generation floor
   local response returncode txid movement_id id
 
-  vtxos=$(printf '%s' "${request}" | jq -c '.vtxos // []')
   all=$(printf '%s' "${request}" | jq -r '.all // false')
   address=$(printf '%s' "${request}" | jq -r '.address // empty')
   label=$(printf '%s' "${request}" | jq -r '.label // empty')
   callback_url=$(printf '%s' "${request}" | jq -r '.callbackURL // empty')
-
-  if [ "${all}" != "true" ] && [ "$(printf '%s' "${vtxos}" | jq 'length')" -eq 0 ]; then
-    echo '{"error":{"code":-32602,"message":"vtxos must be a non-empty list, or all must be true"}}'
+  if [ -n "${callback_url}" ] && ! ark_is_valid_callback_url "${callback_url}"; then
+    echo '{"error":{"code":-32602,"message":"Invalid callbackURL"}}'
     return 1
   fi
-  id=$(ark_job_insert offboard "${label}" "${callback_url}" "${vtxos}")
+
+  if [ "${all}" != "true" ]; then
+    vtxos=$(printf '%s' "${request}" | jq -ce '.vtxos | select(type == "array" and length > 0 and all(.[]; type == "string")) | map(ascii_downcase) | unique') || {
+      echo '{"error":{"code":-32602,"message":"vtxos must be a non-empty list, or all must be true"}}'
+      return 1
+    }
+  fi
+  ark_job_prepare offboard "${label}"
+  case $? in
+    0) ;;
+    2) ark_getjob "${label}" offboard; return $? ;;
+    *) return 1 ;;
+  esac
+  if [ "${all}" = "true" ]; then
+    response=$(ark_barkd_read /wallet/vtxos) || {
+      echo '{"error":{"code":-32001,"message":"Ark VTXOs unavailable; nothing was sent"}}'
+      return 1
+    }
+    vtxos=$(printf '%s' "${response}" | jq -ce '[.[] | select(.state.type == "spendable") | .id | ascii_downcase] | unique') || {
+      echo '{"error":{"code":-32001,"message":"Ark VTXOs invalid; nothing was sent"}}'
+      return 1
+    }
+    if [ "${vtxos}" = '[]' ]; then
+      echo '{"error":{"code":-32602,"message":"No spendable VTXOs to offboard"}}'
+      return 1
+    fi
+  fi
+  id=$(ark_job_insert offboard "${label}" "${callback_url}" "${vtxos}" "${floor}" "${generation}")
   case $? in
     0) ;;
     2) ark_getjob "${label}" offboard; return $? ;;
     *) printf '%s' "${id}"; return 1 ;;
   esac
 
-  if [ "${all}" = "true" ]; then
-    body=$(jq -cn --arg a "${address}" '{address: (if $a == "" then null else $a end)}')
-    response=$(barkd_call POST /wallet/offboard/all "${body}")
-    returncode=$?
-  else
-    body=$(jq -cn --arg a "${address}" --argjson v "${vtxos}" '{address: (if $a == "" then null else $a end), vtxos: $v}')
-    response=$(barkd_call POST /wallet/offboard/vtxos "${body}")
-    returncode=$?
-  fi
+  body=$(jq -cn --arg a "${address}" --argjson v "${vtxos}" '{address: (if $a == "" then null else $a end), vtxos: $v}')
+  response=$(barkd_call POST /wallet/offboard/vtxos "${body}")
+  returncode=$?
   if [ "${returncode}" -ne 0 ]; then
     ark_job_fail "${id}" "${returncode}" "${response}" "${label}"
     return 1
@@ -377,13 +703,85 @@ ark_offboard() {
     '{id: $id, event: "ark_offboard", "label": $lbl, status: "pending", txid: $txid, movementId: $m, callbackURL: (if $cb == "" then null else $cb end)}'
 }
 
-# ark_job_insert <kind> <label> <callback url> [vtxos json]
-# Prints the new job id, or an error document with a non-zero return.
+# ark_refresh: {"vtxos":["..."],"label":"refresh-1","callbackURL":"...","height":N}
+#
+# Registers the specified VTXOs for a delegated refresh with barkd. Because
+# barkd bundles every due-for-refresh VTXO into the round participation,
+# matching in wallet history uses superset containment on input_vtxos.
+ark_refresh() {
+  trace "Entering ark_refresh()..."
+
+  local request=${1}
+  local vtxos label callback_url height body generation floor
+  local response returncode txid movement_id id
+
+  label=$(printf '%s' "${request}" | jq -r '.label // empty')
+  callback_url=$(printf '%s' "${request}" | jq -r '.callbackURL // empty')
+  height=$(printf '%s' "${request}" | jq -r '.height // empty')
+
+  if [ -n "${callback_url}" ] && ! ark_is_valid_callback_url "${callback_url}"; then
+    echo '{"error":{"code":-32602,"message":"Invalid callbackURL"}}'
+    return 1
+  fi
+  if [ -n "${height}" ]; then
+    case "${height}" in
+      *[!0-9]*|0*)
+        echo '{"error":{"code":-32602,"message":"height must be a positive integer"}}'
+        return 1
+        ;;
+    esac
+  fi
+  vtxos=$(printf '%s' "${request}" | jq -ce '.vtxos | select(type == "array" and length > 0 and all(.[]; type == "string")) | map(ascii_downcase) | unique') || {
+    echo '{"error":{"code":-32602,"message":"vtxos must be a non-empty list"}}'
+    return 1
+  }
+
+  ark_job_prepare refresh "${label}"
+  case $? in
+    0) ;;
+    2) ark_getjob "${label}" refresh; return $? ;;
+    *) return 1 ;;
+  esac
+
+  id=$(ark_job_insert refresh "${label}" "${callback_url}" "${vtxos}" "${floor}" "${generation}")
+  case $? in
+    0) ;;
+    2) ark_getjob "${label}" refresh; return $? ;;
+    *) printf '%s' "${id}"; return 1 ;;
+  esac
+
+  body=$(jq -cn --argjson v "${vtxos}" --arg h "${height}" \
+    '{vtxos: $v} + (if $h == "" then {} else {height: ($h | tonumber)} end)')
+  response=$(barkd_call POST /wallet/refresh/delegated/vtxos "${body}")
+  returncode=$?
+  if [ "${returncode}" -ne 0 ]; then
+    ark_job_fail "${id}" "${returncode}" "${response}" "${label}"
+    return 1
+  fi
+
+  txid=$(printf '%s' "${response}" | jq -r '.funding_txid // empty')
+  movement_id=
+  [ -z "${height}" ] && movement_id=$(ark_find_refresh_movement "${vtxos}" "${floor}")
+  if ! sql "UPDATE ark_job SET txid=COALESCE(NULLIF('$(sql_quote "${txid}")', ''), txid), movement_id=COALESCE(${movement_id:-NULL}, movement_id) WHERE id=${id}" > /dev/null; then
+    ark_job_unknown "${id}" "${label}"
+    return 1
+  fi
+
+  jq -cn --argjson id "${id}" --arg lbl "${label}" --arg txid "${txid}" --argjson m "${movement_id:-null}" \
+    --argjson vtxos "${vtxos}" --arg cb "${callback_url}" \
+    '{id: $id, event: "ark_refresh", kind: "refresh", "label": $lbl, status: "pending",
+      txid: (if $txid == "" then null else $txid end), movementId: $m, vtxos: $vtxos,
+      callbackURL: (if $cb == "" then null else $cb end)}'
+}
+
+# ark_job_insert <kind> <label> <callback url> <vtxos json> <history floor> <generation>
+# Prints the new job id. Returns 2 when the label is taken, 3 when another
+# board is still without a movement, or 1 with an error document.
 ark_job_insert() {
   local kind=${1}
   local label=${2}
   local callback_url=${3}
-  local vtxos=${4:-[]}
+  local vtxos=${4}
   local callback_pg=NULL
   local id
 
@@ -392,21 +790,46 @@ ark_job_insert() {
     return 1
   fi
   [ -n "${callback_url}" ] && callback_pg="'$(sql_quote "${callback_url}")'"
-  if ! id=$(sql "INSERT INTO ark_job (kind, label, callback_url, vtxos, status) VALUES ('${kind}', '$(sql_quote "${label}")', ${callback_pg}, '$(sql_quote "${vtxos}")', 'pending') ON CONFLICT (label) DO NOTHING RETURNING id"); then
+  if ! id=$(sql "INSERT INTO ark_job (kind, label, callback_url, vtxos, history_floor, wallet_generation, status)"\
+" VALUES ('${kind}', '$(sql_quote "${label}")', ${callback_pg}, '$(sql_quote "${vtxos}")', ${5}, '${6}', 'pending')"\
+" ON CONFLICT DO NOTHING RETURNING id"); then
     echo '{"error":{"code":-32002,"message":"Could not record Ark job"}}'
     return 1
   fi
   if [ -z "${id}" ]; then
-    return 2
+    id=$(sql "SELECT id FROM ark_job WHERE label='$(sql_quote "${label}")'") || {
+      echo '{"error":{"code":-32002,"message":"Could not record Ark job"}}'
+      return 1
+    }
+    [ -n "${id}" ] && return 2
+    return 3
   fi
   printf '%s' "${id}"
 }
 
+# ark_job_busy <generation>
+ark_job_busy() {
+  local label
+  label=$(sql "SELECT label FROM ark_job WHERE kind='board' AND status='pending' AND movement_id IS NULL AND wallet_generation='${1}'") || label=
+  jq -cn --arg l "${label}" '{error: {code: -32000,
+    message: "Another Ark board has no movement yet; nothing was sent. Retry once ark_getjob shows its movementId or status.",
+    data: {"label": (if $l == "" then null else $l end)}}}'
+}
+
 ark_request_refused() {
   [ "${1}" -eq 2 ] || return 1
+  ark_database_locked "${2}" && return 1
   case "$(barkd_http_code)" in
     408|409|429) return 1 ;;
-    4[0-9][0-9]) ! ark_database_locked "${2}" ;;
+    4[0-9][0-9]) return 0 ;;
+    500)
+      # Scuttle 1.0.0 bark-rest maps anyhow::Error from bark::Wallet to HTTP 500.
+      # Only treat explicit, deterministic pre-broadcast validation/balance errors
+      # as refusals; transport, lock, or unknown errors stay outcome-unknown.
+      printf '%s' "${2}" | jq -r '.message // .error // empty' 2>/dev/null | grep -Eiq \
+        'insufficient money available|not enough money|below minimum|above maximum|dust|invalid destination|invalid address|invalid arkoor address|invalid vtxo|vtxo not found|no vtxos|no spendable|not spendable|already spent|not valid for configured network|invalid invoice|invoice expired|invoice is already paid|cannot create arkoor'
+      return $?
+      ;;
     *) return 1 ;;
   esac
 }
@@ -414,7 +837,7 @@ ark_request_refused() {
 ark_job_unknown() {
   jq -cn --argjson id "${1}" --arg job_label "${2}" \
     '{id: $id, label: $job_label, status: "pending", error: {code: -32001,
-      message: "Ark job outcome is unknown. Check ark_getjob with the original label."}}'
+      message: "Ark job outcome is unknown. Cyphernode finds it in the wallet history; check ark_getjob with the original label."}}'
 }
 
 # ark_job_fail <job id> <barkd_call rc> <barkd body> <label>
@@ -463,7 +886,7 @@ ark_job_row_json() {
 # ln_create_invoice.
 
 ark_is_bolt11() {
-  printf '%s' "${1}" | grep -Eiq '^ln(bc|tb|tbs|bcrt)[0-9]*[munp]?1[ac-hj-np-z02-9]+$'
+  jq -en --arg s "${1}" '$s | test("\\Aln(bc|tb|tbs|bcrt)([1-9][0-9]*[munp]?)?1[ac-hj-np-z02-9]+\\z"; "i")' > /dev/null
 }
 
 ark_is_payment_hash() {
@@ -473,8 +896,10 @@ ark_is_payment_hash() {
 
 # ark_bolt11_amount_msat <bolt11>
 # The amount from the human-readable part; nothing for an amount-less invoice.
+# Returns 1 for malformed amounts, sub-millisatoshi picobitcoin amounts, or
+# amounts exceeding 21M BTC.
 ark_bolt11_amount_msat() {
-  local hrp amount unit
+  local hrp amount unit msat
 
   hrp=${1%1*}
   hrp=$(printf '%s' "${hrp}" | tr 'A-Z' 'a-z' | sed -E 's/^ln(bcrt|tbs|tb|bc)//')
@@ -484,36 +909,41 @@ ark_bolt11_amount_msat() {
     *) amount=${hrp}; unit= ;;
   esac
   case "${amount}" in
-    ''|*[!0-9]*) return 0 ;;
+    ''|0*|*[!0-9]*) return 1 ;;
   esac
+  # Cap digit length before shell arithmetic to avoid 64-bit signed overflow.
+  [ "${#amount}" -le 18 ] || return 1
   case "${unit}" in
-    m) printf '%s' "$((amount * 100000000))" ;;
-    u) printf '%s' "$((amount * 100000))" ;;
-    n) printf '%s' "$((amount * 100))" ;;
-    p) printf '%s' "$((amount / 10))" ;;
-    '') printf '%s' "$((amount * 100000000000))" ;;
+    m) [ "${amount}" -le 21000000000 ] || return 1; msat=$((amount * 100000000)) ;;
+    u) [ "${amount}" -le 21000000000000 ] || return 1; msat=$((amount * 100000)) ;;
+    n) [ "${amount}" -le 21000000000000000 ] || return 1; msat=$((amount * 100)) ;;
+    p)
+      [ "$((amount % 10))" -eq 0 ] || return 1
+      [ "${amount}" -le 2100000000000000000 ] || return 1
+      msat=$((amount / 10))
+      ;;
+    '') [ "${amount}" -le 21000000 ] || return 1; msat=$((amount * 100000000000)) ;;
+    *) return 1 ;;
   esac
+  printf '%s' "${msat}"
 }
 
-# The newest send movement for the payment hash, or for the invoice when no
-# hash is known. Only movements above the optional attempt floor are observed.
-# An invoice paid on the Ark address in its route hints is not
-# a Lightning send: barkd records it as a bark.arkoor send to the invoice.
+# The newest Lightning send for the hash after the optional attempt floor.
 ark_ln_find_send_movement() {
   local path=/history
   local history
   [ -n "${2:-}" ] && path="/history?type=invoice&value=${2}"
   history=$(ark_barkd_read "${path}") || return 1
-  printf '%s' "${history}" | jq -c --arg h "${1}" --arg i "${2:-}" --argjson floor "${3:--1}" '
-    if type == "array" then
-      [ .[] | select(.id > $floor) | select(
-          (.subsystem.name == "bark.lightning_send" and
-            (if $h != "" then .metadata.payment_hash == $h
-             else $i != "" and any(.sent_to[]?; .destination.value == $i) end))
-          or ($i != "" and .subsystem.name == "bark.arkoor" and .subsystem.kind == "send"
-              and any(.sent_to[]?; .destination.value == $i))) ]
-      | max_by(.id) // empty
-    else error("invalid wallet history") end'
+  printf '%s' "${history}" | jq -c --arg h "${1}" --arg i "${2:-}" --argjson floor "${3:-null}" '
+    if type != "array" then error("invalid wallet history") else . end
+    | (map(select(.id > ($floor // -1) and .subsystem.name == "bark.lightning_send"
+        and .metadata.payment_hash == $h))
+       | max_by([($floor == null and .status == "successful"), .id])) as $native
+    | if $floor == null and $native.status != "successful" and $native.status != "pending" and any(.[];
+      .subsystem.name != "bark.lightning_send" and (.status == "successful" or .status == "pending")
+      and any(.sent_to[]?; .destination.type == "invoice" and .destination.value == $i))
+    then error("prior payment to this invoice requires reconciliation")
+    else $native // empty end'
 }
 
 # ark_ln_send_reply <status> <payment hash> <destination> <amount msat> [movement json] [already paid]
@@ -522,21 +952,23 @@ ark_ln_send_reply() {
     {status: $s, payment_hash: (if $h == "" then null else $h end),
      payment_preimage: (.metadata.payment_preimage? // null),
      amount_msat: (if ((.sent_to? // []) | length) > 0 then .sent_to[0].amount_sat * 1000 elif $a == "" then null else ($a | tonumber) end),
-     amount_sent_msat: (if ((.sent_to? // []) | length) > 0 then (.sent_to[0].amount_sat + .offchain_fee_sat) * 1000 else null end),
+     amount_sent_msat: (if ((.sent_to? // []) | length) > 0 then (.sent_to[0].amount_sat + (.offchain_fee_sat // 0)) * 1000 else null end),
      movementId: (.id? // null), destination: $d}
     + (if $ap == "true" then {already_paid: true} else {} end)'
 }
 
 # ark_ln_send_finish <payment hash> <complete|failed> [movement id]
 # While a send is pending, movement_id holds the last movement seen before
-# submission. A terminal movement replaces that floor only if it is newer.
+# submission. A terminal movement replaces that floor only if it is newer;
+# a floor from another wallet generation does not compare.
 ark_ln_send_finish() {
   [ -n "${1}" ] || return 0
   case "${2}" in complete|failed) ;; *) return 1 ;; esac
   case "${3:-}" in *[!0-9]*) return 1 ;; esac
-  sql "UPDATE ark_ln_send SET status='${2}', movement_id=${3:-NULL}, published=(COALESCE(event_message, '') = '')"\
+  sql "UPDATE ark_ln_send SET status='${2}', movement_id=${3:-NULL}, wallet_generation='${ARK_GENERATION:-}',"\
+" published=(COALESCE(event_message, '') = '')"\
 " WHERE payment_hash='$(sql_quote "${1}")' AND status='pending'"\
-" AND (${3:-NULL} IS NULL OR movement_id IS NULL OR movement_id < ${3:-NULL})" > /dev/null
+" AND (${3:-NULL} IS NULL OR movement_id IS NULL OR wallet_generation <> '${ARK_GENERATION:-}' OR movement_id < ${3:-NULL})" > /dev/null
 }
 
 # Called under the callback worker's lock. MQTT QoS 1 acknowledges delivery
@@ -561,11 +993,42 @@ ark_ln_publish_pending() {
   return "${failed}"
 }
 
+ark_url_decode() {
+  local s=${1} out='' rest c1 r1 c2 hex
+  while :; do
+    case "${s}" in
+      *%[0-9a-fA-F][0-9a-fA-F]*)
+        out="${out}${s%%\%*}"
+        rest=${s#*%}
+        c1=${rest%${rest#?}}
+        r1=${rest#?}
+        c2=${r1%${r1#?}}
+        s=${r1#?}
+        hex="${c1}${c2}"
+        [ "${hex}" = "00" ] && return 1
+        out="${out}$(printf "\\$(printf '%03o' "0x${hex}")")"
+        ;;
+      *)
+        out="${out}${s}"
+        break
+        ;;
+    esac
+  done
+  printf '%s' "${out}"
+}
+
+ark_ln_publish_pending_locked() {
+  (
+    flock --timeout 5 8 || exit 1
+    ark_ln_publish_pending
+  ) 8>"${ARK_LOCK_DIR:-${DB_PATH:-/tmp}}/ark-callbacks.lock"
+}
+
 ark_ln_send_begin() {
-  sql "INSERT INTO ark_ln_send (payment_hash, destination, event_message, status, movement_id)"\
-" VALUES ('$(sql_quote "${1}")', '$(sql_quote "${2}")', ${3}, 'pending', ${4})"\
+  sql "INSERT INTO ark_ln_send (payment_hash, destination, event_message, status, movement_id, wallet_generation)"\
+" VALUES ('$(sql_quote "${1}")', '$(sql_quote "${2}")', ${3}, 'pending', ${4}, '${ARK_GENERATION:-}')"\
 " ON CONFLICT (payment_hash) DO UPDATE SET destination=EXCLUDED.destination, event_message=EXCLUDED.event_message,"\
-" status='pending', movement_id=EXCLUDED.movement_id, published=false"\
+" status='pending', movement_id=EXCLUDED.movement_id, wallet_generation=EXCLUDED.wallet_generation, published=false"\
 " WHERE ark_ln_send.status='failed' AND ark_ln_send.published RETURNING id"
 }
 
@@ -573,41 +1036,18 @@ ark_ln_send_begin() {
 #
 # Like ln_pay: the amount and description are checked against the invoice,
 # an invoice already paid or being paid is reported instead of paid again,
-# and the call waits up to 85 seconds for the outcome. The destination can
-# also be a BOLT12 offer, a Lightning address or an LNURL; those and
-# amount-less invoices are paid for expected_msatoshi.
+# and the call waits up to 85 seconds for the outcome. An amount-less
+# invoice is paid for expected_msatoshi.
+#
+# Only BOLT11 invoices: their payment hash is known before barkd is called,
+# so the payment is recorded first and can always be followed. A reusable
+# destination (offer, Lightning address, LNURL) gets its invoice inside
+# barkd's call, and a lost reply would leave that payment untracked.
 #
 # The invoice amount comes from the bolt11 human-readable part. With the
 # lightning feature, Cyphernode's own CLN also decodes the invoice for the
 # description check and the payment hash; without it, the description is
-# not checked and the payment hash comes from barkd's reply.
-# The public key of the Ark server the wallet is on; empty when unknown.
-# Cache across script processes, with an explicit refresh after a failed hint
-# check. The cache contains only a public key.
-ark_server_pubkey() {
-  local cache
-  if [ -n "${ARK_SERVER_PUBKEY_CACHE:-}" ]; then
-    cache=${ARK_SERVER_PUBKEY_CACHE}
-  else
-    [ -n "${DB_PATH:-}" ] || return 1
-    cache=${DB_PATH}/ark_server_pubkey
-  fi
-  local info key tmp
-  [ ! -L "${cache}" ] || return 1
-  if [ "${1:-}" != refresh ] && [ -s "${cache}" ]; then
-    cat "${cache}"
-    return 0
-  fi
-  info=$(BARKD_TIMEOUT=20 ark_barkd_read /wallet/ark-info) || return 1
-  key=$(printf '%s' "${info}" | jq -r '.server_pubkey // empty' 2>/dev/null)
-  [ -n "${key}" ] || return 1
-  umask 077
-  tmp=$(mktemp "${cache}.XXXXXX") || return 1
-  printf '%s' "${key}" > "${tmp}"
-  mv "${tmp}" "${cache}"
-  printf '%s' "${key}"
-}
-
+# not checked and barkd decodes the payment hash.
 ark_lnpay() (
   trace "Entering ark_lnpay()..."
 
@@ -615,7 +1055,7 @@ ark_lnpay() (
   local destination expected_msatoshi expected_description event_message
   local bolt11 invoice_msat amount_sat payment_hash decoded description event_pg
   local connected movement response returncode message body insufficient=
-  local deadline status send attempt_floor=-1 attempt_id= prior_status
+  local deadline status send attempt_floor=-1 attempt_id prior_status
 
   destination=$(printf '%s' "${request}" | jq -r '.destination // .bolt11 // empty')
   expected_msatoshi=$(printf '%s' "${request}" | jq -r '.expected_msatoshi // .expectedMsatoshi // empty')
@@ -626,45 +1066,53 @@ ark_lnpay() (
     echo '{"error":{"code":-32602,"message":"destination is required"}}'
     return 1
   fi
+  if ! ark_is_bolt11 "${destination}"; then
+    echo '{"error":{"code":-32602,"message":"destination must be a BOLT11 invoice"}}'
+    return 1
+  fi
   case "${expected_msatoshi}" in
     *[!0-9]*|0*)
       echo '{"error":{"code":-32602,"message":"expected_msatoshi must be a positive integer number of millisatoshis"}}'
       return 1
       ;;
   esac
+  ARK_GENERATION=$(ark_wallet_generation) || {
+    echo '{"error":{"code":-32002,"message":"Ark wallet generation unreadable; nothing was sent"}}'
+    return 1
+  }
 
-  bolt11=
-  invoice_msat=
+  bolt11=$(printf '%s' "${destination}" | tr 'A-Z' 'a-z')
+  destination=${bolt11}
+  if ! invoice_msat=$(ark_bolt11_amount_msat "${bolt11}"); then
+    echo '{"error":{"code":-32602,"message":"invalid bolt11 invoice amount"}}'
+    return 1
+  fi
   payment_hash=
-  if ark_is_bolt11 "${destination}"; then
-    bolt11=$(printf '%s' "${destination}" | tr 'A-Z' 'a-z')
-    destination=${bolt11}
-    invoice_msat=$(ark_bolt11_amount_msat "${bolt11}")
-    if [ "${FEATURE_LIGHTNING}" = "true" ]; then
-      decoded=$(ln_call_lightningd decode "${bolt11}")
-      if [ "$?" -ne 0 ] || [ "$(printf '%s' "${decoded}" | jq -r '.valid')" = "false" ]; then
-        echo '{"error":{"code":-32602,"message":"invalid bolt11 invoice"}}'
-        return 1
-      fi
-      payment_hash=$(printf '%s' "${decoded}" | jq -r '.payment_hash // empty')
-      description=$(printf '%s' "${decoded}" | jq -r '.description // empty')
-      if [ -n "${expected_description}" ] && [ "${expected_description}" != "${description}" ]; then
-        trace "[ark_lnpay] expected_description does not match the invoice"
-        echo '{"error":{"code":-32602,"message":"expected_description does not match the invoice description"}}'
-        return 1
-      fi
+  if [ "${FEATURE_LIGHTNING}" = "true" ]; then
+    decoded=$(ln_call_lightningd decode "${bolt11}")
+    if [ "$?" -ne 0 ] || [ "$(printf '%s' "${decoded}" | jq -r '.valid')" = "false" ]; then
+      echo '{"error":{"code":-32602,"message":"invalid bolt11 invoice"}}'
+      return 1
+    fi
+    payment_hash=$(printf '%s' "${decoded}" | jq -r '.payment_hash // empty')
+    description=$(printf '%s' "${decoded}" | jq -r '.description // empty')
+    if [ -n "${expected_description}" ] && [ "${expected_description}" != "${description}" ]; then
+      trace "[ark_lnpay] expected_description does not match the invoice"
+      echo '{"error":{"code":-32602,"message":"expected_description does not match the invoice description"}}'
+      return 1
     fi
   fi
 
-  # Serialize the history check and payment submission for this invoice.
-  # A bolt11 without a decoded hash uses its invoice digest as a stable key.
-  local lock_key
-  lock_key=${payment_hash:-$(printf '%s' "${bolt11:-${destination}}" | sha256sum | cut -d ' ' -f1)}
+  # Serialize the history check and payment submission for this invoice using
+  # 256 fixed lock slots under ARK_LOCK_DIR (prevents unbounded inode growth).
+  local lock_key lock_slot
+  lock_key=${payment_hash:-$(printf '%s' "${bolt11}" | sha256sum | cut -d ' ' -f1)}
   case "${lock_key}" in
     *[!0-9a-f]*|'') lock_key=$(printf '%s' "${lock_key}" | sha256sum | cut -d ' ' -f1) ;;
   esac
-  exec 9>"/tmp/ark_lnpay.${lock_key}.lock"
-  if ! flock --timeout 180 9; then
+  lock_slot=$(printf '%s' "${lock_key}" | cut -c1-2)
+  exec 9>"${ARK_LOCK_DIR:-${DB_PATH:-/tmp}}/ark_lnpay.slot.${lock_slot}.lock"
+  if ! flock --timeout "${ARK_LNPAY_LOCK_TIMEOUT:-90}" 9; then
     echo '{"error":{"code":-32002,"message":"another payment for this destination is still being checked"}}'
     return 1
   fi
@@ -689,33 +1137,43 @@ ark_lnpay() (
     amount_sat=$((expected_msatoshi / 1000))
   fi
 
-  # Already paid or in flight: only an invoice can be looked up before paying.
-  if [ -n "${bolt11}" ]; then
-    if [ -z "${payment_hash}" ]; then
-      send=$(ark_barkd_read "/lightning/sends/${bolt11}") || return 1
-      payment_hash=$(printf '%s' "${send}" | jq -r '.payment_hash // empty')
-    fi
-    if ! ark_is_payment_hash "${payment_hash}"; then
-      echo '{"error":{"code":-32002,"message":"Could not bind invoice to its payment hash"}}'
-      return 1
-    fi
-    movement=$(ark_ln_find_send_movement "${payment_hash}" "${bolt11}") || {
-      echo '{"error":{"code":-32001,"message":"Ark payment history unavailable; nothing was sent"}}'
+  # Already paid or in flight. barkd decodes the hash of an unknown invoice.
+  if [ -z "${payment_hash}" ]; then
+    send=$(ark_barkd_read "/lightning/sends/${bolt11}") || {
+      echo '{"error":{"code":-32001,"message":"Ark payment status unavailable; nothing was sent"}}'
       return 1
     }
-    case "$(printf '%s' "${movement}" | jq -r '.status // empty')" in
-      successful)
-        ark_ln_send_reply complete "$(printf '%s' "${movement}" | jq -r '.metadata.payment_hash // empty')" "${destination}" "" "${movement}" true
-        return 0
-        ;;
-      pending)
-        ark_ln_send_reply pending "$(printf '%s' "${movement}" | jq -r '.metadata.payment_hash // empty')" "${destination}" "" "${movement}" true
-        return 1
-        ;;
-    esac
-    attempt_floor=$(printf '%s' "${movement:-null}" | jq -r '.id // -1') || return 1
-    case "${attempt_floor}" in -1) ;; ''|*[!0-9]*) return 1 ;; esac
+    payment_hash=$(printf '%s' "${send}" | jq -r '.payment_hash // empty')
   fi
+  if ! ark_is_payment_hash "${payment_hash}"; then
+    echo '{"error":{"code":-32002,"message":"Could not bind invoice to its payment hash"}}'
+    return 1
+  fi
+  movement=$(ark_ln_find_send_movement "${payment_hash}" "${bolt11}") || {
+    prior_status=$(sql "SELECT status FROM ark_ln_send WHERE payment_hash='${payment_hash}'") || return 1
+    case "${prior_status}" in
+      complete)
+        ark_ln_send_reply complete "${payment_hash}" "${destination}" "${invoice_msat:-${expected_msatoshi}}" '' true
+        return 0 ;;
+      pending)
+        ark_ln_send_reply pending "${payment_hash}" "${destination}" "${invoice_msat:-${expected_msatoshi}}" '' true
+        return 1 ;;
+    esac
+    echo '{"error":{"code":-32001,"message":"Ark payment history could not be verified; nothing was sent"}}'
+    return 1
+  }
+  case "$(printf '%s' "${movement}" | jq -r '.status // empty')" in
+    successful)
+      ark_ln_send_reply complete "$(printf '%s' "${movement}" | jq -r '.metadata.payment_hash // empty')" "${destination}" "" "${movement}" true
+      return 0
+      ;;
+    pending)
+      ark_ln_send_reply pending "$(printf '%s' "${movement}" | jq -r '.metadata.payment_hash // empty')" "${destination}" "" "${movement}" true
+      return 1
+      ;;
+  esac
+  attempt_floor=$(printf '%s' "${movement:-null}" | jq -r '.id // -1') || return 1
+  case "${attempt_floor}" in -1) ;; ''|*[!0-9]*) return 1 ;; esac
 
   # barkd reports a lost server connection as an invalid destination.
   connected=$(ark_barkd_read /wallet/connected)
@@ -731,16 +1189,33 @@ ark_lnpay() (
 
   # Store the callback before barkd can accept the payment and emit a movement.
   event_pg=NULL; [ -n "${event_message}" ] && event_pg="'$(sql_quote "${event_message}")'"
-  if [ -n "${payment_hash}" ]; then
-    if ! attempt_id=$(ark_ln_send_begin "${payment_hash}" "${destination}" "${event_pg}" "${attempt_floor}"); then
-      echo '{"error":{"code":-32002,"message":"Could not record Ark payment; nothing was sent"}}'
-      return 1
-    fi
-    if [ -z "${attempt_id}" ]; then
-      prior_status=$(sql "SELECT status FROM ark_ln_send WHERE payment_hash='${payment_hash}'") || return 1
-      case "${prior_status}" in complete|failed|pending) ;; *) return 1 ;; esac
-      ark_ln_send_reply "${prior_status}" "${payment_hash}" "${destination}" "${invoice_msat:-${expected_msatoshi}}" '' true
-      return 0
+  if ! attempt_id=$(ark_ln_send_begin "${payment_hash}" "${destination}" "${event_pg}" "${attempt_floor}"); then
+    echo '{"error":{"code":-32002,"message":"Could not record Ark payment; nothing was sent"}}'
+    return 1
+  fi
+  if [ -z "${attempt_id}" ]; then
+    prior_status=$(sql "SELECT status FROM ark_ln_send WHERE payment_hash='${payment_hash}'") || return 1
+    if [ "${prior_status}" = "failed" ]; then
+      # Flush any unpublished failure event from a prior attempt and retry once.
+      ark_ln_publish_pending_locked > /dev/null 2>&1 || true
+      attempt_id=$(ark_ln_send_begin "${payment_hash}" "${destination}" "${event_pg}" "${attempt_floor}") || {
+        echo '{"error":{"code":-32002,"message":"Could not record Ark payment; nothing was sent"}}'
+        return 1
+      }
+      if [ -z "${attempt_id}" ]; then
+        echo '{"error":{"code":-32002,"message":"Prior failed payment event is still awaiting publication; retry shortly"}}'
+        return 1
+      fi
+    else
+      case "${prior_status}" in
+        complete)
+          ark_ln_send_reply complete "${payment_hash}" "${destination}" "${invoice_msat:-${expected_msatoshi}}" '' true
+          return 0 ;;
+        pending)
+          ark_ln_send_reply pending "${payment_hash}" "${destination}" "${invoice_msat:-${expected_msatoshi}}" '' true
+          return 1 ;;
+        *) return 1 ;;
+      esac
     fi
   fi
 
@@ -754,37 +1229,21 @@ ark_lnpay() (
     return 1
   fi
   if [ "${returncode}" -ne 0 ]; then
-    message=$(printf '%s' "${response}" | jq -r '.message // empty' 2>/dev/null)
-    case "${message}" in
-      "Insufficient money available"*)
-        insufficient=1
-        trace "[ark_lnpay] mosquitto_pub -h broker -t insufficientfunds"
-        mosquitto_pub -h broker -t insufficientfunds -m "$(jq -cn --arg m "${message}" '{method: "ark_lnpay", error: $m}')"
-        ;;
-    esac
+    message=$(printf '%s' "${response}" | jq -r '.message // .error // empty' 2>/dev/null)
+    if ark_is_insufficient_funds "${response}"; then
+      insufficient=1
+      trace "[ark_lnpay] mosquitto_pub -h broker -t insufficientfunds"
+      mosquitto_pub -h broker -t insufficientfunds -m "$(jq -cn --arg m "${message}" '{method: "ark_lnpay", error: $m}')"
+    fi
     if [ -n "${insufficient}" ] || ark_request_refused "${returncode}" "${response}"; then
       ark_ln_send_finish "${payment_hash}" failed || return 1
+      [ -n "${event_message}" ] && ark_ln_publish_pending_locked > /dev/null 2>&1 || true
     else
       echo '{"error":{"code":-32001,"message":"Lightning payment outcome unknown; check ark_listmovements before retrying"}}'
       return 1
     fi
     barkd_error "${returncode}" "${response}"
     return 1
-  fi
-
-  [ -z "${payment_hash}" ] && payment_hash=$(printf '%s' "${response}" | jq -r '.payment_hash // empty')
-  if ! ark_is_payment_hash "${payment_hash}"; then
-    ark_ln_send_reply pending "" "${destination}" "${invoice_msat:-${expected_msatoshi}}"
-    return 0
-  fi
-
-  # When CLN could not decode a hash (for an offer or Lightning address),
-  # barkd's response supplies it and the row can only be keyed at this point.
-  if [ -z "${attempt_id}" ]; then
-    if ! attempt_id=$(ark_ln_send_begin "${payment_hash}" "${destination}" "${event_pg}" "${attempt_floor}") || [ -z "${attempt_id}" ]; then
-      echo '{"error":{"code":-32001,"message":"Payment was submitted but could not be recorded; outcome unknown; check ark_listmovements"}}'
-      return 1
-    fi
   fi
 
   # A failed send ends in state unknown once its HTLCs are revoked, so
@@ -800,15 +1259,12 @@ ark_lnpay() (
       status=complete
       break
     fi
-    if [ "$(printf '%s' "${movement}" | jq -r '.status // empty')" = "failed" ]; then
-      status=failed
-      break
-    fi
-    # Paid on the invoice's Ark address: final as soon as barkd recorded it.
-    if [ "$(printf '%s' "${movement}" | jq -r 'select(.subsystem.name == "bark.arkoor") | .status')" = "successful" ]; then
-      status=complete
-      break
-    fi
+    case "$(printf '%s' "${movement}" | jq -r '.status // empty')" in
+      failed|canceled)
+        status=failed
+        break
+        ;;
+    esac
     [ "$(date +%s)" -ge "${deadline}" ] && break
     sleep "${ARK_LNPAY_POLL:-2}"
   done
@@ -816,6 +1272,7 @@ ark_lnpay() (
 
   if [ "${status}" != "pending" ]; then
     ark_ln_send_finish "${payment_hash}" "${status}" "$(printf '%s' "${movement}" | jq -r '.id // empty')" || return 1
+    [ -n "${event_message}" ] && ark_ln_publish_pending_locked > /dev/null 2>&1 || true
   fi
 
   ark_ln_send_reply "${status}" "${payment_hash}" "${destination}" "${invoice_msat:-${expected_msatoshi}}" "${movement}"
@@ -842,6 +1299,10 @@ ark_lncreateinvoice() {
   description=$(printf '%s' "${request}" | jq -r '.description // empty')
   expiry=$(printf '%s' "${request}" | jq -r '.expiry // empty')
   callback_url=$(printf '%s' "${request}" | jq -r '.callbackUrl // .callbackURL // empty')
+  if [ -n "${callback_url}" ] && ! ark_is_valid_callback_url "${callback_url}"; then
+    echo '{"error":{"code":-32602,"message":"Invalid callbackURL"}}'
+    return 1
+  fi
   event_message=$(printf '%s' "${request}" | jq -r '.eventMessage // empty')
 
   case "${msatoshi}" in
@@ -916,7 +1377,9 @@ ark_lncreateinvoice() {
     echo '{"error":{"code":-32002,"message":"Could not bind the Ark invoice to a durable payment hash"}}'
     return 1
   fi
-  [ -z "${expires_at}" ] && [ -n "${expiry}" ] && expires_at=$(( $(date +%s) + expiry ))
+  if [ -z "${expires_at}" ]; then
+    expires_at=$(( $(date +%s) + ${expiry:-3600} ))
+  fi
 
   expires_pg=NULL; [ -n "${expires_at}" ] && expires_pg=${expires_at}
   if ! bound=$(sql "UPDATE ark_ln_invoice SET bolt11='$(sql_quote "${bolt11}")', payment_hash='${payment_hash}', expires_at=${expires_pg} WHERE id=${id} RETURNING id") || [ "${bound}" != "${id}" ]; then
@@ -937,13 +1400,16 @@ ark_lngetinvoice() {
   local row bolt11 info state
 
   row=$(sql_json "SELECT id, label, bolt11, payment_hash, amount_sat, description, expires_at, callback_url, event_message,"\
-" status, movement_id, received_sat, fee_sat, calledback FROM ark_ln_invoice WHERE label='$(sql_quote "${1}")'")
+" status, movement_id, received_sat, fee_sat, calledback FROM ark_ln_invoice WHERE label='$(sql_quote "${1}")'") || {
+    echo '{"error":{"code":-32002,"message":"Could not read Ark invoice"}}'
+    return 1
+  }
   if [ -z "${row}" ]; then
     echo '{"error":{"code":-32602,"message":"invoice not found"}}'
     return 1
   fi
 
-  # barkd forgets a receive once it is settled or canceled.
+  # barkd reports state "settled" on paid receives and forgets canceled ones.
   bolt11=$(printf '%s' "${row}" | jq -r '.bolt11 // empty')
   state=null
   if [ -n "${bolt11}" ]; then

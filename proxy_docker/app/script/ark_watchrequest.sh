@@ -21,6 +21,10 @@ ark_watchrequest() {
     return 1
   fi
   callback_url=$(printf '%s' "${request}" | jq -r '.callbackURL // empty')
+  if [ -n "${callback_url}" ] && ! ark_is_valid_callback_url "${callback_url}"; then
+    echo '{"error":{"code":-32602,"message":"Invalid callbackURL"}}'
+    return 1
+  fi
   label=$(printf '%s' "${request}" | jq -r '.label // empty')
   event_message=$(printf '%s' "${request}" | jq -r '.eventMessage // empty')
   expected_amount=$(printf '%s' "${request}" | jq -r '.expectedAmount // empty')
@@ -87,6 +91,7 @@ ark_unwatchrequest() {
     echo '{"error":{"code":-5,"message":"Invalid Ark address"}}'
     return 1
   fi
+  address=$(printf '%s' "${address}" | tr 'A-Z' 'a-z')
   [ "${callback_url}" != "null" ] || callback_url=
   sql_params "UPDATE ark_watching SET watching=false WHERE address=:'address'
     AND (NULLIF(:'callback', '') IS NULL OR callback_url=:'callback');" \

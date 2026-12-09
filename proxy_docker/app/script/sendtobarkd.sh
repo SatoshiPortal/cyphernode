@@ -9,13 +9,17 @@
 # proxy.
 
 barkd_curl_cfg() {
-  if [ ! -s "${BARKD_CURL_CFG}" ]; then
+  local tmp
+  if [ ! -s "${BARKD_CURL_CFG}" ] || [ "${BARKD_TOKEN_FILE}" -nt "${BARKD_CURL_CFG}" ]; then
     if [ ! -s "${BARKD_TOKEN_FILE}" ]; then
       trace "[barkd_curl_cfg] token file ${BARKD_TOKEN_FILE} not found"
       return 1
     fi
     umask 077
-    printf 'header = "Authorization: Bearer %s"\n' "$(cat "${BARKD_TOKEN_FILE}")" > "${BARKD_CURL_CFG}"
+    tmp=$(mktemp "${BARKD_CURL_CFG}.XXXXXX") || return 1
+    printf 'header = "Authorization: Bearer %s"\n' "$(cat "${BARKD_TOKEN_FILE}")" > "${tmp}" || { rm -f "${tmp}"; return 1; }
+    chmod 0600 "${tmp}"
+    mv "${tmp}" "${BARKD_CURL_CFG}" || { rm -f "${tmp}"; return 1; }
   fi
   return 0
 }
@@ -28,14 +32,12 @@ barkd_curl_cfg() {
 # barkd_http_code, because callers run this in a command substitution and a
 # shell return code cannot carry a status above 255.
 barkd_http_code_file() {
-  printf '/tmp/barkd_http_code.%s' "$$"
+  printf '%s/barkd_http_code.%s' "${ARK_LOCK_DIR:-/tmp}" "$$"
 }
 
 barkd_http_code() {
   cat "$(barkd_http_code_file)" 2>/dev/null
 }
-
-trap 'rm -f "$(barkd_http_code_file)"' EXIT
 
 barkd_call() {
   trace "Entering barkd_call()..."

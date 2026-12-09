@@ -14,23 +14,41 @@ ark_cursor_get() {
 }
 
 ark_cursor_set() {
-  sql_params "INSERT INTO cyphernode_props (category, property, value) VALUES ('ark', 'ark_last_pushed_at', :'cursor')
-    ON CONFLICT (category, property) DO UPDATE SET value=EXCLUDED.value;" -v "cursor=${1}" > /dev/null
+  # Guard cursor updates with the catch-up lock and check wallet generation
+  # so a stale notification poll cannot overwrite a fresh generation reset.
+  (
+    flock --timeout 30 7 || exit 1
+    local db_gen
+    db_gen=$(sql "SELECT value FROM cyphernode_props WHERE category='ark' AND property='ark_wallet_generation'") || exit 1
+    [ "${db_gen}" = "${ARK_GENERATION}" ] || exit 1
+    sql_params "INSERT INTO cyphernode_props (category, property, value) VALUES ('ark', 'ark_last_pushed_at', :'cursor')
+      ON CONFLICT (category, property) DO UPDATE SET value=EXCLUDED.value;" -v "cursor=${1}" > /dev/null
+  ) 7>"${ARK_LOCK_DIR:-${DB_PATH:-/tmp}}/ark-manage-missed.lock"
 }
 
 ark_wait_notifications() {
   trace "Entering ark_wait_notifications()..."
 
   local since=${1}
-  local path response returncode notifications notification kind movement last_pushed_at
+  local path response returncode notifications notification kind movement last_pushed_at generation db_gen
 
   path="/notifications/wait"
   [ -n "${since}" ] && path="${path}?since=$(printf '%s' "${since}" | jq -sRr @uri)"
 
+  ARK_GENERATION=$(ark_wallet_generation) || return 1
   response=$(BARKD_TIMEOUT=120 barkd_call GET "${path}")
   returncode=$?
   if [ "${returncode}" -ne 0 ]; then
     trace "[ark_wait_notifications] wait failed with ${returncode}"
+    return 1
+  fi
+  # A wallet created during the wait starts a new generation; the catch-up
+  # resets the cursors for it before any of its movements are processed.
+  generation=$(ark_wallet_generation) || return 1
+  db_gen=$(sql "SELECT value FROM cyphernode_props WHERE category='ark' AND property='ark_wallet_generation'") || return 1
+  if [ "${generation}" != "${ARK_GENERATION}" ] || [ "${db_gen}" != "${ARK_GENERATION}" ]; then
+    trace "[ark_wait_notifications] wallet generation changed, running catch-up"
+    ark_manage_missed
     return 1
   fi
 
@@ -53,7 +71,7 @@ ark_wait_notifications() {
   unset IFS
 
   last_pushed_at=$(printf '%s' "${response}" | jq -r '.last_pushed_at // empty') || return 1
-  if [ -n "${last_pushed_at}" ]; then
+  if [ -n "${last_pushed_at}" ] && [ "${last_pushed_at}" != "${since}" ]; then
     ark_cursor_set "${last_pushed_at}" || return 1
   fi
 
