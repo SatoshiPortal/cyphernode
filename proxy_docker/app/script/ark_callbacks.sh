@@ -74,6 +74,7 @@ ark_process_movement() {
   movement_id=$(printf '%s' "${movement}" | jq -er '.id | numbers | select(. >= 0 and floor == .)') || return 1
   trace "[ark_process_movement] movement ${movement_id} status ${status}"
 
+  ark_movement_upsert "${movement}" || return 1
   ark_job_bind "${movement}" || return 1
 
   # Lightning movements carry their payment hash in the metadata; a failed

@@ -91,10 +91,13 @@ ark_jobs_resolve() {
 }
 
 ark_manage_missed() {
-  trace "Entering ark_manage_missed()..."
+  trace "Entering ark_manage_missed(${1:-full})..."
   (
+  local mode=${1:-full}
   local history floor seen pending new_floor new_seen new_pending movements movement jobs generation
+  local lock_dir now stream_ts sync_ts stale_secs interval_secs unresolved_old
 
+  lock_dir=${ARK_LOCK_DIR:-${DB_PATH:-/tmp}}
   if ! flock --nonblock 7; then
     trace "[ark_manage_missed] could not get the lock"
     exit 1
@@ -104,6 +107,31 @@ ark_manage_missed() {
   sql "UPDATE ark_ln_invoice SET status='expired' WHERE status='unpaid' AND expires_at IS NOT NULL AND expires_at < EXTRACT(EPOCH FROM NOW())" > /dev/null || exit 1
 
   ARK_GENERATION=$(ark_wallet_generation) || exit 1
+
+  # Periodic proxycron calls always deliver pending callbacks, but skip the
+  # full barkd /history scan while ark_notifications.sh is healthy, no old
+  # unresolved jobs wait for reconciliation, and the safety interval hasn't elapsed.
+  if [ "${mode}" = "periodic" ]; then
+    now=$(date +%s)
+    stale_secs=${ARK_STREAM_STALE_SECS:-180}
+    interval_secs=${ARK_MISSED_INTERVAL_SECS:-1800}
+    stream_ts=$(cat "${lock_dir}/ark-stream-healthy" 2>/dev/null || echo 0)
+    sync_ts=$(cat "${lock_dir}/ark-history-synced" 2>/dev/null || echo 0)
+    case "${stream_ts}" in ''|*[!0-9]*) stream_ts=0 ;; esac
+    case "${sync_ts}" in ''|*[!0-9]*) sync_ts=0 ;; esac
+    if [ $((now - stream_ts)) -le "${stale_secs}" ] && [ $((now - sync_ts)) -lt "${interval_secs}" ]; then
+      unresolved_old=$(sql "SELECT COUNT(*) FROM ark_job
+        WHERE status='pending' AND movement_id IS NULL AND history_floor IS NOT NULL
+          AND wallet_generation='${ARK_GENERATION}'
+          AND inserted_ts < CURRENT_TIMESTAMP - INTERVAL '60 seconds'") || unresolved_old=1
+      if [ "${unresolved_old}" = "0" ]; then
+        trace "[ark_manage_missed] periodic: stream healthy, skipping full /history scan"
+        ark_do_callbacks || trace "[ark_manage_missed] callback delivery remains pending"
+        exit 0
+      fi
+    fi
+  fi
+
   if ! history=$(ark_barkd_read /history); then
     trace "[ark_manage_missed] barkd history unavailable"
     ark_do_callbacks
@@ -114,6 +142,7 @@ ark_manage_missed() {
   generation=$(ark_wallet_generation) || exit 1
   [ "${generation}" = "${ARK_GENERATION}" ] || exit 1
   ark_generation_sync "${ARK_GENERATION}" || exit 1
+  printf '%s' "${history}" | ark_movements_cache_bulk "${ARK_GENERATION}" || exit 1
 
   floor=$(sql "SELECT value FROM cyphernode_props WHERE category='ark' AND property='ark_history_floor'") || exit 1
   floor=${floor:-0}
@@ -162,6 +191,7 @@ ark_manage_missed() {
       -v "floor=${new_floor}" -v "seen=${new_seen}" -v "pending=${new_pending}" > /dev/null || exit 1
   fi
 
+  date +%s > "${lock_dir}/ark-history-synced" 2>/dev/null || true
   ark_do_callbacks || trace "[ark_manage_missed] callback delivery remains pending"
   exit 0
   ) 7>"${ARK_LOCK_DIR:-${DB_PATH:-/tmp}}/ark-manage-missed.lock"

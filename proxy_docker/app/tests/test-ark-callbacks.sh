@@ -37,6 +37,7 @@ sql() {
     "SELECT COALESCE(MIN(history_floor), -1) FROM ark_job"*) printf '%s' "${UNRESOLVED_FLOOR:--1}" ;;
     "SELECT COUNT(*) FROM ark_job WHERE kind='offboard'"*) printf '%s' "${STALE_OFFBOARDS:-0}" ;;
     "SELECT COUNT(*) FROM ark_job WHERE kind='refresh'"*) printf '%s' "${STALE_REFRESHES:-0}" ;;
+    *"SELECT COUNT(*) FROM ark_job"*"inserted_ts < CURRENT_TIMESTAMP - INTERVAL '60 seconds'"*) printf '%s' "${UNRESOLVED_OLD:-0}" ;;
     "SELECT row_to_json(t) FROM (SELECT r.id, w.callback_url"*)
       printf '{"id":11,"callback_url":"http://app/cb?a=1|2","label":"order|42","event_message":"ZXZlbnQ=","address":"ark1receiver","amount_sat":12345,"movement_id":9,"vtxos":"[\\"v-recv\\"]","expected_amount_sat":12345}' ;;
     "SELECT row_to_json(t) FROM (SELECT id, kind, label, callback_url"*)
@@ -53,7 +54,15 @@ sql_params() {
   printf '%s\n' "$@" >> "${SQL_LOG}"
   case "${*}" in
     *"UPDATE ark_job SET status="*-v\ movement=5*) [ -z "${FAIL_WRITE:-}" ] || return 1 ;;
+    *"SELECT payload::text FROM ark_movement"*) [ -n "${CACHED_MOVEMENT:-}" ] && printf '%s' "${CACHED_MOVEMENT}" ;;
+    *"SELECT json_build_object('movementId'"*) [ -n "${CACHED_REFRESH:-}" ] && printf '%s' "${CACHED_REFRESH}" ;;
+    *"SELECT GREATEST("*) [ -n "${CACHED_TOP:-}" ] && printf '%s' "${CACHED_TOP}" ;;
   esac
+}
+
+sql_stdin() {
+  cat > /dev/null
+  printf 'sql_stdin\n' >> "${SQL_LOG}"
 }
 
 notify_web() {
@@ -225,5 +234,37 @@ check "a catch-up already in progress makes a new one skip" \
 
 check "runtime lock open failures propagate from both workers" \
   "! ARK_LOCK_DIR='${ARK_LOCK_DIR}/missing' ark_manage_missed 2>/dev/null && ! ARK_LOCK_DIR='${ARK_LOCK_DIR}/missing' ark_do_callbacks 2>/dev/null"
+
+# Verify Postgres ark_movement cache avoids barkd /history on hot paths.
+: > "${SQL_LOG}"
+out_cached=$(CACHED_MOVEMENT='{"id":5,"status":"successful"}' ark_getmovement 5)
+check "ark_getmovement serves cached Postgres movement without calling barkd /history" \
+  "printf '%s' '${out_cached}' | jq -e '.id == 5' > /dev/null && ! grep -q 'GET /history' '${SQL_LOG}'"
+
+: > "${SQL_LOG}"
+out_miss=$(ark_getmovement 5)
+check "ark_getmovement falls back to barkd /history on cache miss and caches it" \
+  "printf '%s' '${out_miss}' | jq -e '.id == 5' > /dev/null && grep -Fxq 'GET /history' '${SQL_LOG}' && grep -Fq 'INSERT INTO ark_movement' '${SQL_LOG}'"
+
+: > "${SQL_LOG}"
+top_cached=$(CACHED_TOP=42 ark_history_top)
+check "ark_history_top serves cached max movement_id without calling barkd /history" \
+  "[ '${top_cached}' = '42' ] && ! grep -q 'GET /history' '${SQL_LOG}'"
+
+# Periodic mode skips full /history scan when stream is healthy and synced recently,
+# while still running ark_do_callbacks; falls back to /history when stream is stale.
+: > "${SQL_LOG}"
+: > "${NOTIFY_LOG}"
+date +%s > "${ARK_LOCK_DIR}/ark-stream-healthy"
+date +%s > "${ARK_LOCK_DIR}/ark-history-synced"
+ark_manage_missed periodic
+check "periodic catch-up skips barkd /history while stream is healthy and delivers callbacks" \
+  "! grep -q 'GET /history' '${SQL_LOG}' && [ -s '${NOTIFY_LOG}' ]"
+
+: > "${SQL_LOG}"
+echo 0 > "${ARK_LOCK_DIR}/ark-stream-healthy"
+ark_manage_missed periodic
+check "periodic catch-up scans barkd /history when stream heartbeat is stale" \
+  "grep -Fxq 'GET /history' '${SQL_LOG}' && grep -Fxq 'sql_stdin' '${SQL_LOG}'"
 
 exit ${fail}

@@ -42,6 +42,7 @@ ark_wait_notifications() {
     trace "[ark_wait_notifications] wait failed with ${returncode}"
     return 1
   fi
+  date +%s > "${ARK_LOCK_DIR:-${DB_PATH:-/tmp}}/ark-stream-healthy" 2>/dev/null || true
   # A wallet created during the wait starts a new generation; the catch-up
   # resets the cursors for it before any of its movements are processed.
   generation=$(ark_wallet_generation) || return 1

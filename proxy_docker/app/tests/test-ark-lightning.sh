@@ -182,6 +182,10 @@ sql_params() {
   case "${1}" in "SELECT payment_hash FROM ark_ln_send WHERE destination="*) printf '%s' "${HASH}" ;; esac
 }
 
+sql_stdin() {
+  cat > /dev/null
+}
+
 mosquitto_pub() {
   printf '%s %s\n' "${4}" "${6}" >> "${MQTT_LOG}"
   if [ "${4}" = ark_lnpay ]; then

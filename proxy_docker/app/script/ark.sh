@@ -23,6 +23,11 @@ sql_params() {
   printf '%s\n' "${statement}" | psql -qAtX -v ON_ERROR_STOP=1 -h postgres -U cyphernode "$@"
 }
 
+# Streams SQL/COPY commands from stdin to PostgreSQL (avoids ARG_MAX on large payloads).
+sql_stdin() {
+  psql -qAtX -v ON_ERROR_STOP=1 -h postgres -U cyphernode
+}
+
 # A locked wallet database is a transient read failure under concurrent
 # barkd requests. Reads have no payment side effect and can be retried.
 ark_barkd_read() {
@@ -60,9 +65,86 @@ ark_wallet_generation() {
   printf '%s' "${generation}"
 }
 
+# Cache a single barkd movement JSON object in PostgreSQL so hot-path lookups
+# (ark_getmovement, ark_getinfo, ark_history_top) never scan barkd /history.
+ark_movement_upsert() {
+  local movement=${1} gen=${2:-${ARK_GENERATION:-}}
+  local mid status sub_name sub_kind completed_at
+  mid=$(printf '%s' "${movement}" | jq -er '.id | numbers | select(. >= 0 and floor == .)') || return 1
+  status=$(printf '%s' "${movement}" | jq -er '.status | strings') || return 1
+  sub_name=$(printf '%s' "${movement}" | jq -r '.subsystem.name // empty')
+  sub_kind=$(printf '%s' "${movement}" | jq -r '.subsystem.kind // empty')
+  completed_at=$(printf '%s' "${movement}" | jq -r '.time.completed_at // empty')
+
+  sql_params "INSERT INTO ark_movement (wallet_generation, movement_id, status, subsystem_name, subsystem_kind, completed_at, payload)
+    VALUES (:'generation', :'movement'::integer, :'status', :'sub_name', :'sub_kind', NULLIF(:'completed_at', ''), :'payload'::jsonb)
+    ON CONFLICT (wallet_generation, movement_id) DO UPDATE SET
+      status=EXCLUDED.status,
+      subsystem_name=EXCLUDED.subsystem_name,
+      subsystem_kind=EXCLUDED.subsystem_kind,
+      completed_at=EXCLUDED.completed_at,
+      payload=EXCLUDED.payload,
+      updated_ts=CURRENT_TIMESTAMP
+    WHERE ark_movement.status IS DISTINCT FROM EXCLUDED.status
+       OR ark_movement.payload IS DISTINCT FROM EXCLUDED.payload;" \
+    -v "generation=${gen}" -v "movement=${mid}" -v "status=${status}" \
+    -v "sub_name=${sub_name}" -v "sub_kind=${sub_kind}" -v "completed_at=${completed_at}" \
+    -v "payload=${movement}" > /dev/null
+}
+
+# Bulk-caches a barkd /history JSON array read from stdin via COPY (no ARG_MAX).
+ark_movements_cache_bulk() {
+  local gen=${1:-${ARK_GENERATION:-}}
+  local gen_q
+  gen_q=$(sql_quote "${gen}")
+  {
+    printf 'CREATE TEMP TABLE _ark_m (j jsonb);\nCOPY _ark_m (j) FROM STDIN;\n'
+    jq -c '.[]' | sed 's/\\/\\\\/g'
+    printf '\\.\n'
+    cat <<SQL
+INSERT INTO ark_movement (wallet_generation, movement_id, status, subsystem_name, subsystem_kind, completed_at, payload)
+SELECT '${gen_q}',
+       (j->>'id')::integer,
+       COALESCE(j->>'status', ''),
+       COALESCE(j->'subsystem'->>'name', ''),
+       COALESCE(j->'subsystem'->>'kind', ''),
+       j->'time'->>'completed_at',
+       j
+FROM _ark_m
+WHERE (j->>'id') ~ '^[0-9]+$'
+ON CONFLICT (wallet_generation, movement_id) DO UPDATE SET
+  status = EXCLUDED.status,
+  subsystem_name = EXCLUDED.subsystem_name,
+  subsystem_kind = EXCLUDED.subsystem_kind,
+  completed_at = EXCLUDED.completed_at,
+  payload = EXCLUDED.payload,
+  updated_ts = CURRENT_TIMESTAMP
+WHERE ark_movement.status IS DISTINCT FROM EXCLUDED.status
+   OR ark_movement.payload IS DISTINCT FROM EXCLUDED.payload;
+SQL
+  } | sql_stdin > /dev/null
+}
+
 # The highest movement id in the wallet history, 0 when it is empty.
 ark_history_top() {
-  local history
+  local gen cached history
+  gen=$(ark_wallet_generation 2>/dev/null || true)
+  cached=$(sql_params "SELECT GREATEST(
+    COALESCE((SELECT MAX(movement_id) FROM ark_movement WHERE wallet_generation=:'generation'), 0),
+    COALESCE((SELECT MAX(movement_id) FROM ark_job WHERE wallet_generation=:'generation'), 0),
+    CASE WHEN COALESCE((SELECT value FROM cyphernode_props WHERE category='ark' AND property='ark_wallet_generation'), '') = :'generation'
+      THEN COALESCE(NULLIF((SELECT value FROM cyphernode_props WHERE category='ark' AND property='ark_history_seen'), '')::integer, 0)
+      ELSE 0 END
+  );" -v "generation=${gen}" 2>/dev/null)
+  case "${cached}" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ "${cached}" -gt 0 ]; then
+        printf '%s' "${cached}"
+        return 0
+      fi
+      ;;
+  esac
   history=$(ark_barkd_read /history) || return 1
   printf '%s' "${history}" | jq -er 'if type == "array" then [.[].id] | max // 0 else empty end'
 }
@@ -293,7 +375,7 @@ ark_is_insufficient_funds() {
 ark_getinfo() {
   trace "Entering ark_getinfo()..."
 
-  local connected info next_round balance vtxos history returncode
+  local connected info next_round balance vtxos gen last_refresh returncode
 
   connected=$(ark_barkd_read /wallet/connected)
   returncode=$?
@@ -305,21 +387,25 @@ ark_getinfo() {
   next_round=$(ark_barkd_read /wallet/next-round) || next_round='null'
   balance=$(ark_barkd_read /wallet/balance) || balance='null'
   vtxos=$(ark_barkd_read /wallet/vtxos) || vtxos='[]'
-  history=$(ark_barkd_read /history) || history='[]'
+  gen=$(ark_wallet_generation 2>/dev/null || true)
+  last_refresh=$(sql_params "SELECT json_build_object('movementId', movement_id, 'completed_at', completed_at)::text
+    FROM ark_movement
+    WHERE wallet_generation=:'generation' AND subsystem_kind='refresh' AND status='successful'
+    ORDER BY movement_id DESC LIMIT 1;" -v "generation=${gen}" 2>/dev/null)
+  [ -n "${last_refresh}" ] || last_refresh='null'
 
   # Health: money that is not spendable shows in balance, coins that need
   # merging in vtxos, and a wallet whose refresh keeps failing in
-  # last_refresh. The coin and movement lists are too big for arguments.
-  printf '%s\n%s\n' "${vtxos}" "${history}" | jq -cn --argjson connected "${connected}" --argjson info "${info}" \
-    --argjson next_round "${next_round}" --argjson balance "${balance}" '
-    input as $vtxos | input as $history
+  # last_refresh. The coin list is too big for arguments.
+  printf '%s\n' "${vtxos}" | jq -cn --argjson connected "${connected}" --argjson info "${info}" \
+    --argjson next_round "${next_round}" --argjson balance "${balance}" --argjson last_refresh "${last_refresh}" '
+    input as $vtxos
     | ([$vtxos[] | select(.state.type == "spendable")]) as $spendable
     | {connected: $connected.connected, ark_info: $info, next_round: $next_round,
        balance: $balance,
        vtxos: {count: ($vtxos | length), spendable: ($spendable | length),
                soonest_expiry_height: ([$spendable[].expiry_height] | min)},
-       last_refresh: ([$history[] | select(.subsystem.kind == "refresh" and .status == "successful")]
-                      | max_by(.id) | if . then {movementId: .id, completed_at: .time.completed_at} else null end)}'
+       last_refresh: $last_refresh}'
 }
 
 # Simple passthroughs
@@ -374,7 +460,7 @@ ark_getmovement() {
   trace "Entering ark_getmovement(${1})..."
 
   local id=${1}
-  local history movement
+  local gen history movement
 
   case "${id}" in
     ''|*[!0-9]*)
@@ -383,12 +469,21 @@ ark_getmovement() {
       ;;
   esac
 
+  gen=$(ark_wallet_generation 2>/dev/null || true)
+  movement=$(sql_params "SELECT payload::text FROM ark_movement WHERE wallet_generation=:'generation' AND movement_id=:'id'::integer;" \
+    -v "generation=${gen}" -v "id=${id}" 2>/dev/null)
+  if [ -n "${movement}" ]; then
+    printf '%s' "${movement}"
+    return 0
+  fi
+
   history=$(ark_barkd_get /history) || { printf '%s' "${history}"; return 1; }
   movement=$(printf '%s' "${history}" | jq -c --argjson id "${id}" '.[] | select(.id == $id)')
   if [ -z "${movement}" ]; then
     echo '{"error":{"code":-32602,"message":"movement not found"}}'
     return 1
   fi
+  ark_movement_upsert "${movement}" "${gen}" 2>/dev/null || true
   printf '%s' "${movement}"
 }
 
@@ -527,6 +622,24 @@ ark_find_send_movement() {
 # Best-effort lookup of the delegated refresh movement created above floor
 # whose input_vtxos is a superset of the requested vtxos.
 ark_find_refresh_movement() {
+  local gen cached found
+  gen=$(ark_wallet_generation 2>/dev/null || true)
+  cached=$(sql_params "SELECT COALESCE(json_agg(payload ORDER BY movement_id), '[]')::text
+    FROM ark_movement
+    WHERE wallet_generation=:'generation' AND movement_id > :'floor'::integer
+      AND subsystem_name='bark.round' AND subsystem_kind='refresh';" \
+    -v "generation=${gen}" -v "floor=${2}" 2>/dev/null)
+  if [ -n "${cached}" ] && [ "${cached}" != '[]' ]; then
+    found=$(printf '%s' "${cached}" | jq -r --argjson v "${1}" --argjson f "${2}" '
+      [ .[] | select(.id > $f and .subsystem.name == "bark.round" and .subsystem.kind == "refresh")
+        | ([.input_vtxos[]? | ascii_downcase]) as $in
+        | select(all($v[]; . as $req | $in | index($req) != null)) ]
+      | if length == 1 then .[0].id else empty end')
+    if [ -n "${found}" ]; then
+      printf '%s' "${found}"
+      return 0
+    fi
+  fi
   ark_barkd_read /history | jq -r --argjson v "${1}" --argjson f "${2}" '
     [ .[] | select(.id > $f and .subsystem.name == "bark.round" and .subsystem.kind == "refresh")
       | ([.input_vtxos[]? | ascii_downcase]) as $in

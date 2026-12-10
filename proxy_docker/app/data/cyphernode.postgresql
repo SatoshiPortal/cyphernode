@@ -377,6 +377,20 @@ ALTER TABLE ark_ln_send ADD COLUMN IF NOT EXISTS wallet_generation VARCHAR NOT N
 CREATE INDEX IF NOT EXISTS idx_ark_ln_send_published_status ON ark_ln_send (published, status);
 CREATE INDEX IF NOT EXISTS idx_ark_ln_send_destination_status ON ark_ln_send (destination, status);
 
+CREATE TABLE IF NOT EXISTS ark_movement (
+  wallet_generation VARCHAR NOT NULL DEFAULT '',
+  movement_id INTEGER NOT NULL,
+  status VARCHAR NOT NULL,
+  subsystem_name VARCHAR NOT NULL DEFAULT '',
+  subsystem_kind VARCHAR NOT NULL DEFAULT '',
+  completed_at VARCHAR,
+  payload JSONB NOT NULL,
+  updated_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (wallet_generation, movement_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ark_movement_refresh
+  ON ark_movement (wallet_generation, subsystem_kind, status, movement_id DESC);
+
 INSERT INTO cyphernode_props (property, value, category)
 SELECT 'ark_last_pushed_at', '', 'ark'
 WHERE NOT EXISTS (SELECT 1 FROM cyphernode_props WHERE property = 'ark_last_pushed_at');

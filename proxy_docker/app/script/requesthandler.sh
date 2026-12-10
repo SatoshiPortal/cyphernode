@@ -277,7 +277,7 @@ main() {
           response=$(manage_missed_conf) || returncode=1
           response=$(do_callbacks) || returncode=1
           if [ "${FEATURE_ARK}" = "true" ]; then
-            response=$(ark_manage_missed) || returncode=1
+            response=$(ark_manage_missed periodic) || returncode=1
           fi
           ;;
         get_txns_spending)
