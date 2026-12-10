@@ -94,7 +94,7 @@ ark_manage_missed() {
   trace "Entering ark_manage_missed(${1:-full})..."
   (
   local mode=${1:-full}
-  local history floor seen pending new_floor new_seen new_pending movements movement jobs generation
+  local history floor seen pending new_floor new_seen new_pending movements movement jobs generation cached_final
   local lock_dir now stream_ts sync_ts stale_secs interval_secs unresolved_old
 
   lock_dir=${ARK_LOCK_DIR:-${DB_PATH:-/tmp}}
@@ -142,7 +142,6 @@ ark_manage_missed() {
   generation=$(ark_wallet_generation) || exit 1
   [ "${generation}" = "${ARK_GENERATION}" ] || exit 1
   ark_generation_sync "${ARK_GENERATION}" || exit 1
-  printf '%s' "${history}" | ark_movements_cache_bulk "${ARK_GENERATION}" || exit 1
 
   floor=$(sql "SELECT value FROM cyphernode_props WHERE category='ark' AND property='ark_history_floor'") || exit 1
   floor=${floor:-0}
@@ -151,15 +150,34 @@ ark_manage_missed() {
   pending=$(sql "SELECT value FROM cyphernode_props WHERE category='ark' AND property='ark_history_pending'") || exit 1
   pending=${pending:-[]}
 
-  movements=$(printf '%s' "${history}" | jq -c --argjson f "${floor}" --argjson s "${seen}" --argjson p "${pending}" '
-    .[] | select((.status == "successful" or .status == "failed" or .status == "canceled") and .id > $f)
-    | select(.id > $s or (.id as $i | $p | any(.[]; . == $i)))') || exit 1
+  # Pure Ark receives already recorded in ark_receive and pure outgoing arkoor
+  # sends (which have no watch/job/LN side effects) only need bulk caching below;
+  # skipping them avoids thousands of redundant shell/psql forks on restart.
+  cached_final=$(sql_params "SELECT COALESCE(json_agg(DISTINCT movement_id), '[]') FROM ark_receive
+    WHERE wallet_generation=:'generation' AND movement_id > :'floor'::integer;" \
+    -v "generation=${ARK_GENERATION}" -v "floor=${floor}") || cached_final='[]'
+  case "${cached_final}" in '['*']') ;; *) cached_final='[]' ;; esac
+
+  movements=$(printf '%s' "${history}" | jq -c --argjson f "${floor}" --argjson s "${seen}" --argjson p "${pending}" --argjson c "${cached_final}" '
+    ($c | map({(tostring): true}) | add // {}) as $rec_done
+    | .[] | select((.status == "successful" or .status == "failed" or .status == "canceled") and .id > $f)
+    | select(.id > $s or (.id as $i | $p | any(.[]; . == $i)))
+    | select((.subsystem.name? == "bark.arkoor" and .subsystem.kind? == "send" and ([.received_on[]? | select(.destination.type == "ark")] | length) == 0) | not)
+    | select((
+        (.subsystem.name? == "bark.arkoor" or .subsystem.name? == "" or .subsystem.name? == null)
+        and ([.received_on[]? | select(.destination.type == "ark")] | length) > 0
+        and $rec_done[.id | tostring] == true
+      ) | not)') || exit 1
   local IFS="
 "
   for movement in ${movements}; do
     ark_process_movement "${movement}" || exit 1
   done
   unset IFS
+
+  # Bulk-cache after replaying missed movements so ark_movement never masks an
+  # unprocessed movement if a previous run crashed mid-replay.
+  printf '%s' "${history}" | ark_movements_cache_bulk "${ARK_GENERATION}" || exit 1
 
   ark_jobs_resolve "${history}" || exit 1
 
@@ -192,7 +210,11 @@ ark_manage_missed() {
   fi
 
   date +%s > "${lock_dir}/ark-history-synced" 2>/dev/null || true
-  ark_do_callbacks || trace "[ark_manage_missed] callback delivery remains pending"
+  if [ "${mode}" = "async" ]; then
+    touch "${lock_dir}/ark-callbacks-dirty" 2>/dev/null || true
+  else
+    ark_do_callbacks || trace "[ark_manage_missed] callback delivery remains pending"
+  fi
   exit 0
   ) 7>"${ARK_LOCK_DIR:-${DB_PATH:-/tmp}}/ark-manage-missed.lock"
 }

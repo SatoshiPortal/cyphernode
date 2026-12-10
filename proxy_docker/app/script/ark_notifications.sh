@@ -49,7 +49,7 @@ ark_wait_notifications() {
   db_gen=$(sql "SELECT value FROM cyphernode_props WHERE category='ark' AND property='ark_wallet_generation'") || return 1
   if [ "${generation}" != "${ARK_GENERATION}" ] || [ "${db_gen}" != "${ARK_GENERATION}" ]; then
     trace "[ark_wait_notifications] wallet generation changed, running catch-up"
-    ark_manage_missed
+    ark_manage_missed async
     return 1
   fi
 
@@ -65,7 +65,7 @@ ark_wait_notifications() {
         ;;
       channel-lagging)
         trace "[ark_wait_notifications] stream lagged, running catch-up"
-        ark_manage_missed || return 1
+        ark_manage_missed async || return 1
         ;;
     esac
   done
@@ -117,14 +117,15 @@ ark_callback_loop() {
 
 . ./ark_manage_missed.sh
 
-# On start, catch up first so a long outage is covered before resuming the stream.
-while ! ark_manage_missed; do
-  sleep 10
-done
-
 ark_callback_loop &
 cb_pid=$!
 trap 'kill "${cb_pid}" 2>/dev/null || true' EXIT TERM INT
+
+# On start, catch up first so a long outage is covered before resuming the stream.
+# Use async mode so HTTP webhook backlogs never delay starting /notifications/wait.
+while ! ark_manage_missed async; do
+  sleep 10
+done
 
 while :
 do

@@ -309,4 +309,11 @@ out_stale=$(ark_listmovements '{"limit":1}')
 check "ark_listmovements falls back to barkd /history when stream heartbeat is stale" \
   "printf '%s' '${out_stale}' | jq -e 'length == 1 and .[0].id == 8' > /dev/null && grep -Fxq 'GET /history' '${SQL_LOG}'"
 
+: > "${SQL_LOG}"
+: > "${NOTIFY_LOG}"
+rm -f "${ARK_LOCK_DIR}/ark-callbacks-dirty"
+ark_manage_missed async
+check "async catch-up touches callbacks-dirty instead of blocking synchronously on HTTP callbacks" \
+  "[ -e '${ARK_LOCK_DIR}/ark-callbacks-dirty' ] && [ ! -s '${NOTIFY_LOG}' ] && grep -Fxq 'sql_stdin' '${SQL_LOG}'"
+
 exit ${fail}

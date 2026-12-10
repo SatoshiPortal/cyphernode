@@ -74,7 +74,6 @@ ark_process_movement() {
   movement_id=$(printf '%s' "${movement}" | jq -er '.id | numbers | select(. >= 0 and floor == .)') || return 1
   trace "[ark_process_movement] movement ${movement_id} status ${status}"
 
-  ark_movement_upsert "${movement}" || return 1
   ark_job_bind "${movement}" || return 1
 
   # Lightning movements carry their payment hash in the metadata; a failed
@@ -86,6 +85,7 @@ ark_process_movement() {
         successful) ark_ln_send_finish "$(printf '%s' "${movement}" | jq -r '.metadata.payment_hash // empty')" complete "${movement_id}" || return 1 ;;
         failed|canceled) ark_ln_send_finish "$(printf '%s' "${movement}" | jq -r '.metadata.payment_hash // empty')" failed "${movement_id}" || return 1 ;;
       esac
+      ark_movement_upsert "${movement}" || return 1
       return 0
       ;;
     bark.lightning_receive)
@@ -101,6 +101,7 @@ ark_process_movement() {
           fi
           ;;
       esac
+      ark_movement_upsert "${movement}" || return 1
       return 0
       ;;
   esac
@@ -109,7 +110,10 @@ ark_process_movement() {
     successful) job_status=successful; job_error= ;;
     failed) job_status=failed; job_error='Ark movement failed' ;;
     canceled) job_status=failed; job_error='Ark movement canceled' ;;
-    *) return 0 ;;
+    *)
+      ark_movement_upsert "${movement}" || return 1
+      return 0
+      ;;
   esac
 
   vtxos=$(printf '%s' "${movement}" | jq -c '.output_vtxos // []') || return 1
@@ -160,6 +164,10 @@ ark_process_movement() {
     WHERE status='pending' AND movement_id=:'movement'::integer AND wallet_generation=:'generation';" \
     -v "job_status=${job_status}" -v "job_error=${job_error}" \
     -v "txid=${txid}" -v "vtxos=${vtxos}" -v "movement=${movement_id}" -v "generation=${ARK_GENERATION:-}" > /dev/null || return 1
+
+  # Upsert after side effects so a final row in ark_movement serves as crash-safe
+  # proof that receive/job state has already been recorded.
+  ark_movement_upsert "${movement}" || return 1
 
   return 0
 }
