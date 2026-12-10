@@ -156,9 +156,12 @@ check "server not connected is refused before anything is sent" \
   "jqcheck '${out}' '.error.code == -32003' && ! grep -q 'POST /wallet/send' '${BARKD_LOG}'"
 CONNECTED=true
 
+: > "${SQL_LOG}"
 out=$(ark_send '{"destination":"'${DEST}'","amount":500}')
 check "successful send is accepted with the movement made after it, not an older one" \
   "jqcheck '${out}' '.status == \"accepted\" and .movementId == 6 and .details.destination == \"${DEST}\" and .details.amount_sat == 500'"
+check "successful send caches its matched movement in ark_movement" \
+  "grep -Fq 'INSERT INTO ark_movement' '${SQL_LOG}' && grep -Fxq 'movement=6' '${SQL_LOG}'"
 check "send without eventMessage publishes nothing" "! grep -q '^ark_send' '${MQTT_LOG}'"
 
 : > "${BARKD_LOG}"

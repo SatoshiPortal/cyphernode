@@ -77,10 +77,42 @@ ark_wait_notifications() {
   fi
 
   if [ -n "${notifications}" ]; then
-    ark_do_callbacks || return 1
+    # Signal the persistent callback worker instead of delivering HTTP webhooks
+    # synchronously; slow or dead webhooks must never stall /notifications/wait
+    # or trigger the stream's 10s error backoff.
+    touch "${ARK_LOCK_DIR:-${DB_PATH:-/tmp}}/ark-callbacks-dirty" 2>/dev/null || true
   fi
 
   return 0
+}
+
+# Persistent callback delivery loop decoupled from the barkd notification stream.
+# Drains fresh callbacks immediately whenever new movements arrive, and runs a
+# bounded retry pass every ARK_CALLBACK_RETRY_INTERVAL_SECS seconds.
+ark_callback_loop() {
+  local lock_dir=${ARK_LOCK_DIR:-${DB_PATH:-/tmp}}
+  local dirty_file="${lock_dir}/ark-callbacks-dirty"
+  local retry_interval=${ARK_CALLBACK_RETRY_INTERVAL_SECS:-30}
+  local last_retry=0 now mode
+
+  case "${retry_interval}" in ''|*[!0-9]*|0) retry_interval=30 ;; esac
+
+  while :; do
+    now=$(date +%s)
+    mode=
+    if [ $((now - last_retry)) -ge "${retry_interval}" ]; then
+      mode=full
+      last_retry=${now}
+    elif [ -e "${dirty_file}" ]; then
+      mode=fresh
+    fi
+    if [ -n "${mode}" ]; then
+      rm -f "${dirty_file}" 2>/dev/null || true
+      ark_do_callbacks "${mode}" || trace "[ark_callback_loop] callback delivery (${mode}) remains pending"
+      [ -e "${dirty_file}" ] && continue
+    fi
+    sleep 1
+  done
 }
 
 . ./ark_manage_missed.sh
@@ -89,6 +121,10 @@ ark_wait_notifications() {
 while ! ark_manage_missed; do
   sleep 10
 done
+
+ark_callback_loop &
+cb_pid=$!
+trap 'kill "${cb_pid}" 2>/dev/null || true' EXIT TERM INT
 
 while :
 do

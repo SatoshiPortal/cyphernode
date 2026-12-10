@@ -183,20 +183,63 @@ ark_ln_receive_movement() {
 " WHERE payment_hash='$(sql_quote "${payment_hash}")' AND status <> 'paid'" > /dev/null
 }
 
-# Posts pending MQTT events and HTTP callbacks. The lock keeps the notification
-# stream and proxycron from posting the same callback twice. MQTT publishing
-# runs first so slow or dead HTTP webhooks never starve broker events, and HTTP
-# delivery prioritizes fresh callbacks (lowest callback_failures first) with
-# bounded batch size and failure cap to prevent head-of-line blocking.
-ark_do_callbacks() {
-  trace "Entering ark_do_callbacks()..."
-  (
-  local rows row failed=0
-  local max_failures=${ARK_MAX_CALLBACK_FAILURES:-20}
-  local batch_limit=${ARK_CALLBACK_BATCH:-25}
-  local fail_clause=
+# ark_drain_callbacks <mode> <handler> <select_base> <id_col> <fail_col>
+# Drains all fresh (callback_failures = 0) rows first in bounded batches so dead
+# webhooks never starve live deliveries. In full mode, also retries a small
+# bounded budget of previously failed rows, skipping any row just attempted in
+# the fresh pass.
+ark_drain_callbacks() {
+  local mode=${1} handler=${2} select_base=${3} id_col=${4} fail_col=${5}
+  local rows row row_id count round last_id=0 seen_ids=" " failed=0
   local IFS="
 "
+
+  round=0
+  while [ "${round}" -lt "${max_rounds}" ]; do
+    round=$((round + 1))
+    rows=$(sql_json "${select_base} AND COALESCE(${fail_col}, 0) = 0 AND ${id_col} > ${last_id} ORDER BY ${id_col} ASC LIMIT ${batch_limit}") || return 2
+    [ -n "${rows}" ] || break
+    count=0
+    for row in ${rows}; do
+      row_id=$(printf '%s' "${row}" | jq -r '.id // empty')
+      [ -n "${row_id}" ] && seen_ids="${seen_ids}${row_id} " && last_id=${row_id}
+      count=$((count + 1))
+      "${handler}" "${row}" || failed=1
+    done
+    [ "${count}" -lt "${batch_limit}" ] && break
+  done
+
+  if [ "${mode}" != "fresh" ]; then
+    local retry_clause=" AND COALESCE(${fail_col}, 0) > 0"
+    [ "${max_failures}" -gt 0 ] && retry_clause="${retry_clause} AND COALESCE(${fail_col}, 0) < ${max_failures}"
+    rows=$(sql_json "${select_base}${retry_clause} ORDER BY COALESCE(${fail_col}, 0) ASC, ${id_col} ASC LIMIT ${retry_limit}") || return 2
+    for row in ${rows}; do
+      row_id=$(printf '%s' "${row}" | jq -r '.id // empty')
+      case "${seen_ids}" in *" ${row_id} "*) continue ;; esac
+      "${handler}" "${row}" || failed=1
+    done
+  fi
+
+  return "${failed}"
+}
+
+# Posts pending MQTT events and HTTP callbacks. The lock keeps the callback
+# worker and proxycron from posting the same callback twice. MQTT publishing
+# runs first so slow or dead HTTP webhooks never starve broker events. Fresh
+# callbacks (callback_failures = 0) are always drained ahead of retries, and
+# retries run under a small per-pass budget and failure cap so dead endpoints
+# never head-of-line block live deliveries.
+#
+# Usage: ark_do_callbacks [full|fresh] (default: full)
+ark_do_callbacks() {
+  trace "Entering ark_do_callbacks(${1:-full})..."
+  (
+  local mode=${1:-full}
+  local failed=0 rc=0
+  local max_failures=${ARK_MAX_CALLBACK_FAILURES:-20}
+  local batch_limit=${ARK_CALLBACK_BATCH:-25}
+  local retry_limit=${ARK_CALLBACK_RETRY_BATCH:-5}
+  local max_rounds=${ARK_CALLBACK_FRESH_ROUNDS:-10}
 
   if ! flock --timeout 60 8; then
     trace "[ark_do_callbacks] could not get the lock"
@@ -205,7 +248,8 @@ ark_do_callbacks() {
 
   case "${max_failures}" in ''|*[!0-9]*) max_failures=20 ;; esac
   case "${batch_limit}" in ''|*[!0-9]*|0) batch_limit=25 ;; esac
-  [ "${max_failures}" -gt 0 ] && fail_clause=" AND COALESCE(callback_failures, 0) < ${max_failures}"
+  case "${retry_limit}" in ''|*[!0-9]*|0) retry_limit=5 ;; esac
+  case "${max_rounds}" in ''|*[!0-9]*|0) max_rounds=10 ;; esac
 
   # Publish MQTT events and mark callback-less rows before slow HTTP webhooks.
   ark_ln_publish_pending || failed=1
@@ -213,28 +257,20 @@ ark_do_callbacks() {
   sql "UPDATE ark_job SET calledback=true WHERE NOT calledback AND status <> 'pending' AND (callback_url IS NULL OR callback_url = '')" > /dev/null || failed=1
   sql "UPDATE ark_ln_invoice SET calledback=true WHERE NOT calledback AND status = 'paid' AND (callback_url IS NULL OR callback_url = '')" > /dev/null || failed=1
 
-  rows=$(sql_json "SELECT r.id, w.callback_url, w.label, w.event_message, r.address, r.amount_sat, r.movement_id, r.vtxos, w.expected_amount_sat"\
-" FROM ark_receive r JOIN ark_watching w ON w.id = r.ark_watching_id"\
-" WHERE NOT r.calledback AND w.callback_url IS NOT NULL AND w.callback_url <> ''"\
-"$([ "${max_failures}" -gt 0 ] && printf ' AND COALESCE(r.callback_failures, 0) < %s' "${max_failures}")"\
-" ORDER BY COALESCE(r.callback_failures, 0) ASC, r.id ASC LIMIT ${batch_limit}") || exit 1
-  for row in ${rows}; do
-    ark_receive_callback "${row}" || failed=1
-  done
+  ark_drain_callbacks "${mode}" ark_receive_callback \
+    "SELECT r.id, w.callback_url, w.label, w.event_message, r.address, r.amount_sat, r.movement_id, r.vtxos, w.expected_amount_sat FROM ark_receive r JOIN ark_watching w ON w.id = r.ark_watching_id WHERE NOT r.calledback AND w.callback_url IS NOT NULL AND w.callback_url <> ''" \
+    "r.id" "r.callback_failures"
+  rc=$?; [ "${rc}" -eq 2 ] && exit 1; [ "${rc}" -ne 0 ] && failed=1
 
-  rows=$(sql_json "SELECT id, kind, label, callback_url, txid, movement_id, vtxos, status, error FROM ark_job"\
-" WHERE NOT calledback AND status <> 'pending' AND callback_url IS NOT NULL AND callback_url <> ''${fail_clause}"\
-" ORDER BY COALESCE(callback_failures, 0) ASC, id ASC LIMIT ${batch_limit}") || exit 1
-  for row in ${rows}; do
-    ark_job_callback "${row}" || failed=1
-  done
+  ark_drain_callbacks "${mode}" ark_job_callback \
+    "SELECT id, kind, label, callback_url, txid, movement_id, vtxos, status, error FROM ark_job WHERE NOT calledback AND status <> 'pending' AND callback_url IS NOT NULL AND callback_url <> ''" \
+    "id" "callback_failures"
+  rc=$?; [ "${rc}" -eq 2 ] && exit 1; [ "${rc}" -ne 0 ] && failed=1
 
-  rows=$(sql_json "SELECT id, label, bolt11, payment_hash, callback_url, event_message, amount_sat, received_sat, fee_sat, movement_id FROM ark_ln_invoice"\
-" WHERE NOT calledback AND status = 'paid' AND callback_url IS NOT NULL AND callback_url <> ''${fail_clause}"\
-" ORDER BY COALESCE(callback_failures, 0) ASC, id ASC LIMIT ${batch_limit}") || exit 1
-  for row in ${rows}; do
-    ark_ln_invoice_callback "${row}" || failed=1
-  done
+  ark_drain_callbacks "${mode}" ark_ln_invoice_callback \
+    "SELECT id, label, bolt11, payment_hash, callback_url, event_message, amount_sat, received_sat, fee_sat, movement_id FROM ark_ln_invoice WHERE NOT calledback AND status = 'paid' AND callback_url IS NOT NULL AND callback_url <> ''" \
+    "id" "callback_failures"
+  rc=$?; [ "${rc}" -eq 2 ] && exit 1; [ "${rc}" -ne 0 ] && failed=1
 
   exit "${failed}"
   ) 8>"${ARK_LOCK_DIR:-${DB_PATH:-/tmp}}/ark-callbacks.lock"

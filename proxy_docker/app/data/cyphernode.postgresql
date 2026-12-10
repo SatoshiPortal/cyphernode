@@ -390,6 +390,10 @@ CREATE TABLE IF NOT EXISTS ark_movement (
 );
 CREATE INDEX IF NOT EXISTS idx_ark_movement_refresh
   ON ark_movement (wallet_generation, subsystem_kind, status, movement_id DESC);
+CREATE INDEX IF NOT EXISTS idx_ark_movement_status_pending
+  ON ark_movement (wallet_generation, movement_id) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_ark_movement_input_vtxos
+  ON ark_movement USING GIN ((payload->'input_vtxos'));
 
 INSERT INTO cyphernode_props (property, value, category)
 SELECT 'ark_last_pushed_at', '', 'ark'

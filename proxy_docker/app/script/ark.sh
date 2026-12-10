@@ -452,8 +452,146 @@ ark_listvtxos() {
   ark_barkd_get /wallet/vtxos
 }
 
+# Returns 0 when the PostgreSQL ark_movement cache has completed initial sync,
+# the notification stream heartbeat is fresh, and the cached generation matches.
+ark_cache_is_fresh() {
+  local gen=${1:-}
+  local lock_dir=${ARK_LOCK_DIR:-${DB_PATH:-/tmp}}
+  local stale_secs=${ARK_STREAM_STALE_SECS:-180}
+  local now stream_ts db_gen
+
+  [ -e "${lock_dir}/ark-history-synced" ] || return 1
+  [ -e "${lock_dir}/ark-stream-healthy" ] || return 1
+  stream_ts=$(cat "${lock_dir}/ark-stream-healthy" 2>/dev/null || echo 0)
+  case "${stream_ts}" in ''|*[!0-9]*) return 1 ;; esac
+  case "${stale_secs}" in ''|*[!0-9]*|0) stale_secs=180 ;; esac
+  now=$(date +%s)
+  [ $((now - stream_ts)) -le "${stale_secs}" ] || return 1
+  db_gen=$(sql "SELECT value FROM cyphernode_props WHERE category='ark' AND property='ark_wallet_generation'" 2>/dev/null) || return 1
+  [ "${db_gen}" = "${gen}" ]
+}
+
+# ark_listmovements [filter_json]
+# Without a filter (GET /ark_listmovements), proxies barkd /history unchanged.
+# With a filter JSON object (POST /ark_listmovements), serves narrow queries
+# (limit, status, after_id, input_vtxos/include_pending) from the Postgres
+# ark_movement cache when fresh, and serves address queries directly from
+# barkd /history?type=ark&value=<address> for authoritative reconciliation.
 ark_listmovements() {
-  ark_barkd_get /history
+  local request=${1:-}
+  local address after_id limit status has_vtxos include_pending gen history out gen_q cond
+
+  if [ -z "${request}" ] || [ "${request}" = "{}" ]; then
+    ark_barkd_get /history
+    return $?
+  fi
+
+  if ! printf '%s' "${request}" | jq -e 'type == "object"' > /dev/null 2>&1; then
+    echo '{"error":{"code":-32602,"message":"filter must be a JSON object"}}'
+    return 1
+  fi
+
+  address=$(printf '%s' "${request}" | jq -r 'if .address == null then "" elif (.address | type) == "string" then .address else "__INVALID__" end')
+  if [ "${address}" = "__INVALID__" ] || { [ -n "${address}" ] && ! ark_is_address "${address}"; }; then
+    echo '{"error":{"code":-5,"message":"Invalid Ark address"}}'
+    return 1
+  fi
+  [ -n "${address}" ] && address=$(printf '%s' "${address}" | tr 'A-Z' 'a-z')
+
+  after_id=$(printf '%s' "${request}" | jq -r 'if .after_id == null then "" elif (.after_id | type) == "number" and .after_id >= 0 and (.after_id | floor) == .after_id then (.after_id | tostring) else "__INVALID__" end')
+  if [ "${after_id}" = "__INVALID__" ]; then
+    echo '{"error":{"code":-32602,"message":"after_id must be a non-negative integer"}}'
+    return 1
+  fi
+
+  limit=$(printf '%s' "${request}" | jq -r 'if .limit == null then "" elif (.limit | type) == "number" and .limit >= 1 and .limit <= 10000 and (.limit | floor) == .limit then (.limit | tostring) else "__INVALID__" end')
+  if [ "${limit}" = "__INVALID__" ]; then
+    echo '{"error":{"code":-32602,"message":"limit must be an integer between 1 and 10000"}}'
+    return 1
+  fi
+
+  status=$(printf '%s' "${request}" | jq -r 'if .status == null then "" elif (.status | type) == "string" then .status else "__INVALID__" end')
+  case "${status}" in
+    ''|pending|successful|failed|canceled) ;;
+    *)
+      echo '{"error":{"code":-32602,"message":"status must be pending, successful, failed, or canceled"}}'
+      return 1
+      ;;
+  esac
+
+  has_vtxos=$(printf '%s' "${request}" | jq -r 'if has("input_vtxos") and .input_vtxos != null then "true" else "false" end')
+  if [ "${has_vtxos}" = "true" ]; then
+    if ! printf '%s' "${request}" | jq -e '(.input_vtxos | type) == "array" and all(.input_vtxos[]; type == "string" and test("^[A-Za-z0-9:._-]+$"))' > /dev/null 2>&1; then
+      echo '{"error":{"code":-32602,"message":"input_vtxos must be an array of valid VTXO ids"}}'
+      return 1
+    fi
+  fi
+  include_pending=$(printf '%s' "${request}" | jq -r 'if .include_pending == true then "true" else "false" end')
+
+  # Address queries hit barkd directly so payout crash recovery is always authoritative.
+  if [ -n "${address}" ]; then
+    history=$(ark_barkd_get "/history?type=ark&value=${address}") || { printf '%s' "${history}"; return 1; }
+    printf '%s\n%s\n' "${request}" "${history}" | jq -cn '
+      input as $req | input as $hist
+      | [ $hist[]
+          | select(($req.after_id == null) or (.id > $req.after_id))
+          | select(($req.status == null) or (.status == $req.status)) ]
+      | if $req.limit != null then (sort_by(.id) | reverse | .[:$req.limit]) else . end'
+    return $?
+  fi
+
+  gen=$(ark_wallet_generation 2>/dev/null || true)
+  if ark_cache_is_fresh "${gen}"; then
+    if [ "${has_vtxos}" = "true" ]; then
+      gen_q=$(sql_quote "${gen}")
+      if [ "${include_pending}" = "true" ]; then
+        cond="(status = 'pending' OR (status = 'successful' AND (payload->'input_vtxos') ?| ARRAY(SELECT vid FROM _v)))"
+      else
+        cond="(status IN ('pending','successful') AND (payload->'input_vtxos') ?| ARRAY(SELECT vid FROM _v))"
+      fi
+      out=$({
+        printf 'CREATE TEMP TABLE _v (vid text);\nCOPY _v (vid) FROM STDIN;\n'
+        printf '%s' "${request}" | jq -r '.input_vtxos[]'
+        printf '\\.\n'
+        cat <<SQL
+SELECT COALESCE(json_agg(payload ORDER BY movement_id ASC), '[]'::json)
+FROM ark_movement
+WHERE wallet_generation = '${gen_q}'
+  AND ${cond};
+SQL
+      } | sql_stdin 2>/dev/null)
+    else
+      local where="wallet_generation=:'generation'"
+      [ -n "${status}" ] && where="${where} AND status=:'status'"
+      [ -n "${after_id}" ] && where="${where} AND movement_id > :'after_id'::integer"
+      if [ -n "${limit}" ]; then
+        out=$(sql_params "SELECT COALESCE(json_agg(payload ORDER BY movement_id DESC), '[]'::json)
+          FROM (SELECT movement_id, payload FROM ark_movement WHERE ${where} ORDER BY movement_id DESC LIMIT ${limit}) t;" \
+          -v "generation=${gen}" -v "status=${status}" -v "after_id=${after_id:-0}" 2>/dev/null)
+      else
+        out=$(sql_params "SELECT COALESCE(json_agg(payload ORDER BY movement_id ASC), '[]'::json)
+          FROM ark_movement WHERE ${where};" \
+          -v "generation=${gen}" -v "status=${status}" -v "after_id=${after_id:-0}" 2>/dev/null)
+      fi
+    fi
+    if [ -n "${out}" ]; then
+      printf '%s' "${out}"
+      return 0
+    fi
+  fi
+
+  # Cache stale or unavailable: fall back to live barkd /history with identical filtering.
+  history=$(ark_barkd_get /history) || { printf '%s' "${history}"; return 1; }
+  printf '%s\n%s\n' "${request}" "${history}" | jq -cn '
+    input as $req | input as $hist
+    | (if ($req.input_vtxos? | type) == "array" then ($req.input_vtxos | map({(.): true}) | add // {}) else null end) as $vset
+    | [ $hist[]
+        | select(($req.after_id == null) or (.id > $req.after_id))
+        | select(($req.status == null) or (.status == $req.status))
+        | select($vset == null or
+            ($req.include_pending == true and .status == "pending") or
+            ((.status == "pending" or .status == "successful") and any(.input_vtxos[]?; $vset[.] == true))) ]
+    | if $req.limit != null then (sort_by(.id) | reverse | .[:$req.limit]) else . end'
 }
 
 ark_getmovement() {
@@ -528,7 +666,7 @@ ark_send() {
 
   local request=${1}
   local destination amount event_message
-  local connected floor history response returncode message movement_id
+  local connected floor history response returncode message matched_movement movement_id
 
   destination=$(printf '%s' "${request}" | jq -r '.destination // empty')
   amount=$(printf '%s' "${request}" | jq -r '.amount // empty')
@@ -592,7 +730,13 @@ ark_send() {
 
   message=$(printf '%s' "${response}" | jq -r '.message // ""')
   movement_id=
-  [ -n "${floor}" ] && movement_id=$(ark_find_send_movement "${destination}" "${amount}" "${floor}")
+  if [ -n "${floor}" ]; then
+    matched_movement=$(ark_find_send_movement "${destination}" "${amount}" "${floor}")
+    if [ -n "${matched_movement}" ]; then
+      movement_id=$(printf '%s' "${matched_movement}" | jq -r '.id // empty')
+      ark_movement_upsert "${matched_movement}" "$(ark_wallet_generation 2>/dev/null || true)" 2>/dev/null || true
+    fi
+  fi
 
   if [ -n "${event_message}" ]; then
     trace "[ark_send] mosquitto_pub -h broker -t ark_send"
@@ -609,12 +753,12 @@ ark_send() {
 # The one successful (or in-flight pending) movement after the floor that paid
 # amount to the destination; nothing when there is none or more than one.
 ark_find_send_movement() {
-  ark_barkd_read "/history?type=ark&value=${1}" | jq -r --arg d "${1}" --argjson a "${2}" --argjson f "${3}" '
+  ark_barkd_read "/history?type=ark&value=${1}" | jq -c --arg d "${1}" --argjson a "${2}" --argjson f "${3}" '
     [ .[] | select((.status == "successful" or .status == "pending") and .id > $f)
       | select(any(.sent_to[]; .destination.type == "ark" and (.destination.value | ascii_downcase) == $d and .amount_sat == $a)) ] as $matches
     | ([$matches[] | select(.status == "successful")]) as $ok
-    | if ($ok | length) == 1 then $ok[0].id
-      elif ($ok | length) == 0 and ($matches | length) == 1 then $matches[0].id
+    | if ($ok | length) == 1 then $ok[0]
+      elif ($ok | length) == 0 and ($matches | length) == 1 then $matches[0]
       else empty end'
 }
 

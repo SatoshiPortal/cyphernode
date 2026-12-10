@@ -1246,7 +1246,11 @@ main() {
                 returncode=$?
                 ;;
               ark_listmovements)
-                response=$(ark_listmovements)
+                if [ "${http_method}" = "POST" ]; then
+                  response=$(ark_listmovements "${line}")
+                else
+                  response=$(ark_listmovements)
+                fi
                 returncode=$?
                 ;;
               ark_getmovement)

@@ -45,6 +45,7 @@ sql() {
     "SELECT value FROM cyphernode_props WHERE category='ark' AND property='ark_history_floor'") printf '%s' "${FLOOR:-4}" ;;
     "SELECT value FROM cyphernode_props WHERE category='ark' AND property='ark_history_seen'") printf '%s' "${SEEN:-}" ;;
     "SELECT value FROM cyphernode_props WHERE category='ark' AND property='ark_history_pending'") printf '%s' "${PENDING:-}" ;;
+    "SELECT value FROM cyphernode_props WHERE category='ark' AND property='ark_wallet_generation'") printf '%s' "${DB_GENERATION:-}" ;;
     "SELECT COALESCE(json_agg(DISTINCT movement_id)"*) printf '%s' "${BOUND_JOBS:-[]}" ;;
     *) ;;
   esac
@@ -57,12 +58,15 @@ sql_params() {
     *"SELECT payload::text FROM ark_movement"*) [ -n "${CACHED_MOVEMENT:-}" ] && printf '%s' "${CACHED_MOVEMENT}" ;;
     *"SELECT json_build_object('movementId'"*) [ -n "${CACHED_REFRESH:-}" ] && printf '%s' "${CACHED_REFRESH}" ;;
     *"SELECT GREATEST("*) [ -n "${CACHED_TOP:-}" ] && printf '%s' "${CACHED_TOP}" ;;
+    *"SELECT COALESCE(json_agg(payload ORDER BY movement_id"*) [ -n "${CACHED_LIST:-}" ] && printf '%s' "${CACHED_LIST}" ;;
   esac
 }
 
 sql_stdin() {
   cat > /dev/null
   printf 'sql_stdin\n' >> "${SQL_LOG}"
+  [ -n "${CACHED_VTXO_LIST:-}" ] && printf '%s' "${CACHED_VTXO_LIST}"
+  return 0
 }
 
 notify_web() {
@@ -157,10 +161,17 @@ check "receive callback keeps labels and URLs containing the field separator" \
   "grep -q '^http://app/cb?a=1|2 {\"id\":11,\"event\":\"ark_receive\",\"address\":\"ark1receiver\",\"label\":\"order|42\",\"eventMessage\":\"ZXZlbnQ=\",\"amount_sat\":12345,\"expectedAmount\":12345,\"movementId\":9,\"vtxos\":\\[\"v-recv\"\\]}$' '${NOTIFY_LOG}'"
 check "job callback names the kind, label, txid and movement id" \
   "grep -q '^http://app/job {\"id\":3,\"event\":\"ark_board\",\"label\":\"topup-1\",\"status\":\"successful\",\"txid\":\"txid-b\",\"movementId\":9,\"vtxos\":\\[\"v-board\"\\],\"error\":null}$' '${NOTIFY_LOG}'"
-check "delivered callbacks are marked and MQTT publish runs before HTTP callbacks with failure cap and ordering" \
+check "delivered callbacks are marked and MQTT publish runs before fresh-first HTTP callbacks with bounded retries" \
   "grep -q 'UPDATE ark_receive SET calledback=true' '${SQL_LOG}' && grep -q 'UPDATE ark_job SET calledback=true' '${SQL_LOG}' &&
-   grep -Fq 'COALESCE(r.callback_failures, 0) < 20 ORDER BY COALESCE(r.callback_failures, 0) ASC, r.id ASC LIMIT 25' '${SQL_LOG}' &&
+   grep -Fq 'COALESCE(r.callback_failures, 0) = 0 AND r.id > 0 ORDER BY r.id ASC LIMIT 25' '${SQL_LOG}' &&
+   grep -Fq 'COALESCE(r.callback_failures, 0) > 0 AND COALESCE(r.callback_failures, 0) < 20 ORDER BY COALESCE(r.callback_failures, 0) ASC, r.id ASC LIMIT 5' '${SQL_LOG}' &&
    [ \"\$(grep -n 'FROM ark_ln_send' '${SQL_LOG}' | head -n1 | cut -d: -f1)\" -lt \"\$(grep -n 'FROM ark_receive r JOIN' '${SQL_LOG}' | head -n1 | cut -d: -f1)\" ]"
+
+: > "${SQL_LOG}"
+: > "${NOTIFY_LOG}"
+ark_do_callbacks fresh
+check "fresh callback mode drains callback_failures = 0 without querying failed retries" \
+  "grep -Fq 'COALESCE(r.callback_failures, 0) = 0' '${SQL_LOG}' && ! grep -Fq 'COALESCE(r.callback_failures, 0) > 0' '${SQL_LOG}' && [ -s '${NOTIFY_LOG}' ]"
 
 # --- catch-up ----------------------------------------------------------------
 
@@ -266,5 +277,36 @@ echo 0 > "${ARK_LOCK_DIR}/ark-stream-healthy"
 ark_manage_missed periodic
 check "periodic catch-up scans barkd /history when stream heartbeat is stale" \
   "grep -Fxq 'GET /history' '${SQL_LOG}' && grep -Fxq 'sql_stdin' '${SQL_LOG}'"
+
+# Filtered POST /ark_listmovements serves narrow queries from Postgres cache when fresh,
+# falls back to barkd /history when stale, and always hits barkd for address queries.
+date +%s > "${ARK_LOCK_DIR}/ark-stream-healthy"
+date +%s > "${ARK_LOCK_DIR}/ark-history-synced"
+
+: > "${SQL_LOG}"
+out_lim=$(CACHED_LIST='[{"id":8,"status":"successful"}]' ark_listmovements '{"limit":1}')
+check "ark_listmovements limit=1 serves cached Postgres top movement without barkd /history" \
+  "printf '%s' '${out_lim}' | jq -e 'length == 1 and .[0].id == 8' > /dev/null && ! grep -q 'GET /history' '${SQL_LOG}'"
+
+: > "${SQL_LOG}"
+out_pend=$(CACHED_LIST='[{"id":6,"status":"pending"}]' ark_listmovements '{"status":"pending"}')
+check "ark_listmovements status=pending serves cached Postgres rows without barkd /history" \
+  "printf '%s' '${out_pend}' | jq -e 'length == 1 and .[0].status == \"pending\"' > /dev/null && ! grep -q 'GET /history' '${SQL_LOG}'"
+
+: > "${SQL_LOG}"
+out_vtxo=$(CACHED_VTXO_LIST='[{"id":6,"status":"pending","input_vtxos":["v1:0"]}]' ark_listmovements '{"input_vtxos":["v1:0"],"include_pending":true}')
+check "ark_listmovements input_vtxos streams through sql_stdin without barkd /history" \
+  "printf '%s' '${out_vtxo}' | jq -e 'length == 1 and .[0].id == 6' > /dev/null && grep -Fxq 'sql_stdin' '${SQL_LOG}' && ! grep -q 'GET /history' '${SQL_LOG}'"
+
+: > "${SQL_LOG}"
+out_addr=$(ark_listmovements '{"address":"ark1qpzry9x8gf2tvdw0s3jn54khce6mua7lqpzry9x8gf2tvdw0s3jn54khce6mua7l","after_id":5}')
+check "ark_listmovements address+after_id hits authoritative barkd filtered history" \
+  "printf '%s' '${out_addr}' | jq -e '[.[].id] == [6,8]' > /dev/null && grep -Fxq 'GET /history?type=ark&value=ark1qpzry9x8gf2tvdw0s3jn54khce6mua7lqpzry9x8gf2tvdw0s3jn54khce6mua7l' '${SQL_LOG}'"
+
+: > "${SQL_LOG}"
+echo 0 > "${ARK_LOCK_DIR}/ark-stream-healthy"
+out_stale=$(ark_listmovements '{"limit":1}')
+check "ark_listmovements falls back to barkd /history when stream heartbeat is stale" \
+  "printf '%s' '${out_stale}' | jq -e 'length == 1 and .[0].id == 8' > /dev/null && grep -Fxq 'GET /history' '${SQL_LOG}'"
 
 exit ${fail}
