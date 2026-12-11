@@ -31,6 +31,10 @@
 . ./elements_pegin.sh
 . ./elements_pegout.sh
 . ./paymentalist.sh
+. ./ark.sh
+. ./ark_watchrequest.sh
+. ./ark_callbacks.sh
+. ./ark_manage_missed.sh
 
 main() {
   trace "Entering main()..."
@@ -81,7 +85,7 @@ main() {
       if [ "${http_method}" = "POST" ] && [ "${content_length}" -gt "0" ]; then
 #        read -rd '' -n ${content_length} line
         line=$(dd bs=1 count=${content_length} 2>/dev/null)
-        line=$(echo "${line}" | jq -c)
+        line=$(printf '%s' "${line}" | jq -c)
         trace "[main] line=${line}"
       fi
       case "${cmd}" in
@@ -265,13 +269,16 @@ main() {
         executecallbacks)
           # curl (GET) http://192.168.111.152:8080/executecallbacks
 
-          response=$(elements_manage_not_imported)
-          response=$(elements_manage_missed_conf)
-          response=$(elements_do_callbacks)
-          response=$(manage_not_imported)
-          response=$(manage_missed_conf)
-          response=$(do_callbacks)
-          returncode=$?
+          returncode=0
+          response=$(elements_manage_not_imported) || returncode=1
+          response=$(elements_manage_missed_conf) || returncode=1
+          response=$(elements_do_callbacks) || returncode=1
+          response=$(manage_not_imported) || returncode=1
+          response=$(manage_missed_conf) || returncode=1
+          response=$(do_callbacks) || returncode=1
+          if [ "${FEATURE_ARK}" = "true" ]; then
+            response=$(ark_manage_missed periodic) || returncode=1
+          fi
           ;;
         get_txns_spending)
           # curl (GET) http://192.168.111.152:8080/get_txns_spending/20/10
@@ -1220,12 +1227,149 @@ main() {
           response=$(check_bolt11_mrh "${bolt11}" "${network}")
           returncode=$?
           ;;
+        ark_*)
+          if [ "${FEATURE_ARK}" != "true" ]; then
+            response='{"error":{"code":-32601,"message":"Ark feature is not enabled"}}'
+            returncode=1
+          else
+            case "${cmd}" in
+              ark_getinfo)
+                response=$(ark_getinfo)
+                returncode=$?
+                ;;
+              ark_getbalance)
+                response=$(ark_getbalance)
+                returncode=$?
+                ;;
+              ark_listvtxos)
+                response=$(ark_listvtxos)
+                returncode=$?
+                ;;
+              ark_listmovements)
+                if [ "${http_method}" = "POST" ]; then
+                  response=$(ark_listmovements "${line}")
+                else
+                  response=$(ark_listmovements)
+                fi
+                returncode=$?
+                ;;
+              ark_getmovement)
+                response=$(ark_getmovement "$(printf '%s' "${line}" | cut -d ' ' -f2 | cut -d '/' -f3)")
+                returncode=$?
+                ;;
+              ark_getnewaddress)
+                response=$(ark_getnewaddress)
+                returncode=$?
+                ;;
+              ark_validateaddress)
+                if [ "${http_method}" = "POST" ]; then
+                  response=$(ark_validateaddress "${line}")
+                else
+                  local raw_path raw_addr
+                  raw_path=$(printf '%s' "${line}" | cut -d ' ' -f2)
+                  raw_addr=
+                  case "${raw_path}" in
+                    /ark_validateaddress/*) raw_addr=$(ark_url_decode "${raw_path#/ark_validateaddress/}") ;;
+                  esac
+                  response=$(ark_validateaddress "${raw_addr}")
+                fi
+                returncode=$?
+                ;;
+              ark_watch)
+                response=$(ark_watchrequest "${line}")
+                returncode=$?
+                ;;
+              ark_unwatch)
+                if [ "${http_method}" = "POST" ]; then
+                  response=$(ark_unwatchrequest "$(printf '%s' "${line}" | jq -r '.id // empty')" "$(ark_request_address "${line}")" "$(printf '%s' "${line}" | jq -r '.callbackURL // empty')")
+                else
+                  local raw_path raw_addr
+                  raw_path=$(printf '%s' "${line}" | cut -d ' ' -f2)
+                  raw_addr=
+                  case "${raw_path}" in
+                    /ark_unwatch/*) raw_addr=$(ark_url_decode "${raw_path#/ark_unwatch/}") ;;
+                  esac
+                  response=$(ark_unwatchrequest "" "${raw_addr}" "")
+                fi
+                returncode=$?
+                ;;
+              ark_getactivewatches)
+                response=$(ark_getactivewatches)
+                returncode=$?
+                ;;
+              ark_send)
+                response=$(ark_send "${line}")
+                returncode=$?
+                ;;
+              ark_board_funding_address)
+                response=$(ark_board_funding_address "${line}")
+                returncode=$?
+                ;;
+              ark_board)
+                response=$(ark_board "${line}")
+                returncode=$?
+                ;;
+              ark_offboard)
+                response=$(ark_offboard "${line}")
+                returncode=$?
+                ;;
+              ark_offboardfee)
+                response=$(ark_offboardfee "${line}")
+                returncode=$?
+                ;;
+              ark_refresh)
+                response=$(ark_refresh "${line}")
+                returncode=$?
+                ;;
+              ark_getjob)
+                local raw_path job_label
+                raw_path=$(printf '%s' "${line}" | cut -d ' ' -f2)
+                job_label=
+                case "${raw_path}" in
+                  /ark_getjob/*) job_label=$(ark_url_decode "${raw_path#/ark_getjob/}") ;;
+                esac
+                response=$(ark_getjob "${job_label}")
+                returncode=$?
+                ;;
+              ark_onchain_getnewaddress)
+                response=$(ark_onchain_getnewaddress)
+                returncode=$?
+                ;;
+              ark_onchain_getbalance)
+                response=$(ark_onchain_getbalance)
+                returncode=$?
+                ;;
+              ark_lnpay)
+                response=$(ark_lnpay "${line}")
+                returncode=$?
+                ;;
+              ark_lncreateinvoice)
+                response=$(ark_lncreateinvoice "${line}")
+                returncode=$?
+                ;;
+              ark_lngetinvoice)
+                local raw_path inv_label
+                raw_path=$(printf '%s' "${line}" | cut -d ' ' -f2)
+                inv_label=
+                case "${raw_path}" in
+                  /ark_lngetinvoice/*) inv_label=$(ark_url_decode "${raw_path#/ark_lngetinvoice/}") ;;
+                esac
+                response=$(ark_lngetinvoice "${inv_label}")
+                returncode=$?
+                ;;
+              *)
+                response='{"error": {"code": -32601, "message": "Method not found"}, "id": "1"}'
+                returncode=1
+                ;;
+            esac
+          fi
+          ;;
         *)
           response='{"error": {"code": -32601, "message": "Method not found"}, "id": "1"}'
           returncode=1
           ;;
       esac
-      response=$(echo "${response}" | jq -Mc)
+      response=$(printf '%s' "${response}" | jq -Mc)
       response_to_client "${response}" ${returncode}
       break
     fi

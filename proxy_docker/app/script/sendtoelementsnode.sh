@@ -65,8 +65,12 @@ send_to_elements_node()
   local config=${2}
   local data=${3}
 
-  trace "[send_to_elements_node] curl -m 60 -s --config ${config} -H \"Content-Type: application/json\" -d \"${data}\" ${node_url}"
-  result=$(curl -m 60 -s --config ${config} -H "Content-Type: application/json" -d "${data}" ${node_url})
+  if [ "${#data}" -gt 4096 ]; then
+    trace "[send_to_elements_node] curl -m 60 -s --config ${config} -H \"Content-Type: application/json\" --data-binary @- ${node_url} (${#data} bytes)"
+  else
+    trace "[send_to_elements_node] curl -m 60 -s --config ${config} -H \"Content-Type: application/json\" --data-binary @- ${node_url} data=${data}"
+  fi
+  result=$(printf '%s' "${data}" | curl -m 60 -s --config "${config}" -H "Content-Type: application/json" --data-binary @- "${node_url}")
   returncode=$?
   trace_rc ${returncode}
   # trace "[send_to_elements_node] result=${result}"
@@ -74,7 +78,7 @@ send_to_elements_node()
   if [ "${returncode}" -eq 0 ]; then
     # Node responded, let's see if we got an error message from the node
     # jq -e will have a return code of 1 if the supplied tag is null.
-    errorstring=$(echo "${result}" | jq -e ".error")
+    errorstring=$(printf '%s' "${result}" | jq -e ".error")
     if [ "$?" -eq "0" ]; then
       # Error tag not null, so there's an error
       trace "[send_to_elements_node] Node responded, error found in response: ${errorstring}"
@@ -85,7 +89,7 @@ send_to_elements_node()
   fi
 
   # Output response to stdout before exiting with return code
-  echo "${result}"
+  printf '%s\n' "${result}"
 
   trace_rc ${returncode}
   return ${returncode}

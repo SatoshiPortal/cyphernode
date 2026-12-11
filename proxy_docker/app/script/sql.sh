@@ -5,7 +5,7 @@
 sql() {
   trace "Entering sql()..."
 
-  local select_id=${2}
+  local select_id=${2:-}
   local response
   local inserted_id
   local returncode
@@ -24,9 +24,9 @@ sql() {
       returncode=$?
       trace_rc ${returncode}
     fi
-    echo -n "${inserted_id}"
+    printf '%s' "${inserted_id}"
   else
-    echo -n "${response}"
+    printf '%s' "${response}"
   fi
 
   return ${returncode}

@@ -158,10 +158,19 @@
 elements_confirmation() {
   trace "[elements_confirmation] Entering elements_confirmation()..."
 
-  local tx_details=$(echo "${1}" | base64 -d)
+  local tx_details
+  if [ "${1}" = "-" ]; then
+    tx_details=$(base64 -d)
+  else
+    tx_details=$(printf '%s' "${1}" | base64 -d)
+  fi
   local bypass_callbacks=${2}
 
-  trace "[elements_confirmation] tx_details=${tx_details}"
+  if [ "${#tx_details}" -gt 4096 ]; then
+    trace "[elements_confirmation] tx_details=(${#tx_details} bytes)"
+  else
+    trace "[elements_confirmation] tx_details=${tx_details}"
+  fi
   trace "[elements_confirmation] bypass_callbacks=${bypass_callbacks}"
 
   local returncode

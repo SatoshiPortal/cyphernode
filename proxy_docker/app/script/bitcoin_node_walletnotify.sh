@@ -10,7 +10,7 @@ bitcoin_node_walletnotify() {
     mosquitto_sub -h broker -t cyphernode/bitcoin/walletnotify | while read -r message
     do
       trace "[bitcoin_node_walletnotify] Processing cyphernode/bitcoin/walletnotify from bitcoin node"
-      ./confirmation.sh "${message}"
+      printf '%s' "${message}" | ./confirmation.sh -
     done
 
     trace "[bitcoin_node_walletnotify] reconnecting in 10 secs"

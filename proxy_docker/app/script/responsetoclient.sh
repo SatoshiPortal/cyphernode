@@ -8,14 +8,14 @@ response_to_client() {
   local response=${1}
   local returncode=${2}
   local contenttype=${3}
-  local length=$(echo -n "${response}" | wc -c)
+  local length=$(printf '%s' "${response}" | wc -c)
 
   [ -z "${contenttype}" ] && contenttype="application/json"
 
-  ([ -z "${returncode}" ] || [ "${returncode}" -eq "0" ]) && echo -n "HTTP/1.1 200 OK\r\n"
-  [ -n "${returncode}" ] && [ "${returncode}" -ne "0" ] && echo -n "HTTP/1.1 400 Bad Request\r\n"
+  ([ -z "${returncode}" ] || [ "${returncode}" -eq "0" ]) && printf 'HTTP/1.1 200 OK\r\n'
+  [ -n "${returncode}" ] && [ "${returncode}" -ne "0" ] && printf 'HTTP/1.1 400 Bad Request\r\n'
 
-  echo -n "Content-Type: ${contenttype}\r\nContent-Length: ${length}\r\n\r\n${response}"
+  printf 'Content-Type: %s\r\nContent-Length: %s\r\n\r\n%s' "${contenttype}" "${length}" "${response}"
 
   # Small delay needed for the data to be processed correctly by peer
   sleep 1
